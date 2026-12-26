@@ -32,7 +32,7 @@ import { createWarriors3D } from './engine/warriors-3d.js?v=27';
 import { createProps3D } from './engine/props-3d.js';
 import { createCamera3D } from './engine/camera-3d.js?v=21';
 
-import { createMeteorVfx } from './vfx/meteor-vfx.js';
+import { createMeteorVfx } from './vfx/meteor-vfx.js?v=49';
 import { createVortexVfx } from './vfx/vortex-vfx.js?v=26';
 import { createLightningVfx } from './vfx/lightning-vfx.js?v=30';
 import { createFreezeVfx } from './vfx/freeze-vfx.js';
@@ -44,7 +44,7 @@ import { createTargetReticle } from './vfx/target-reticle.js';
 import { createBattleAudio } from './audio/battle-audio.js?v=46';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=27';
-import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=48';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=49';
 
 const NUM_AGENTS = 10000;
 const POWER_RADIUS = {
@@ -66,6 +66,45 @@ const POWER_COLORS_RGB = {
   6: [1.0, 0.42, 0.12],
   7: [0.98, 0.36, 0.66],
 };
+
+// Terrain vertices use UV = grid / 64, with texture samples at cell centers.
+const TERRAIN_TEXEL_OFFSET = -0.5;
+
+function volcanoTargets(grid) {
+  const targets = [];
+  const sector = 2 * Math.PI / 5;
+  const base = Math.random() * 2 * Math.PI;
+  for (let i = 0; i < 5; i++) {
+    const angle = base + (i + (Math.random() - 0.5) * 0.34) * sector;
+    const radius = 12 + Math.random() * 10;
+    const x = 32 + Math.cos(angle) * radius;
+    const y = 32 + Math.sin(angle) * radius;
+
+    // Snap coastal shots to the nearest dry tile. Stay well outside the
+    // simulation's volcano trigger (distance squared < 56), even on fallback.
+    let best = Infinity;
+    let tx, ty;
+    for (let gy = 5; gy < 60; gy++) {
+      for (let gx = 5; gx < 60; gx++) {
+        const d2 = (gx - x) ** 2 + (gy - y) ** 2;
+        if (d2 >= best || (gx - 32) ** 2 + (gy - 32) ** 2 < 10.5 ** 2) continue;
+        if (sampleTerrainHeight(grid, gx, gy) <= 0.30) continue;
+        if (sampleTerrainHeight(grid, gx + TERRAIN_TEXEL_OFFSET, gy + TERRAIN_TEXEL_OFFSET) <= 0.30) continue;
+        if (targets.some(t => t.tx === gx && t.ty === gy)) continue;
+        best = d2;
+        tx = gx;
+        ty = gy;
+      }
+    }
+    if (best < Infinity) targets.push({ tx, ty });
+  }
+  // Shuffle the firing order so the volley doesn't sweep clockwise.
+  for (let i = targets.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [targets[i], targets[j]] = [targets[j], targets[i]];
+  }
+  return targets;
+}
 
 async function main() {
   const glCanvas = document.getElementById('gl-canvas');
@@ -148,6 +187,7 @@ async function main() {
   let runFinalMs = 0;
   let runPowersUsed = 0;
   let localResetSeq = 0;
+  const volcanoVolleys = [];
   let runTelemetryFlushed = false;
   let runBaseDrowned = 0;
   let runBaseBurned = 0;
@@ -236,9 +276,9 @@ async function main() {
     }
   }
 
-  function worldCoordsForGrid(gx, gy) {
+  function worldCoordsForGrid(gx, gy, sampleOffset = 0) {
     const { grid } = sim.views();
-    const h = Math.max(sampleTerrainHeight(grid, gx, gy), SEA_LEVEL);
+    const h = Math.max(sampleTerrainHeight(grid, gx + sampleOffset, gy + sampleOffset), SEA_LEVEL);
     return { wx: (gx - 32) * WORLD_SCALE, wy: h * HEIGHT_SCALE, wz: (gy - 32) * WORLD_SCALE };
   }
 
@@ -586,7 +626,7 @@ async function main() {
   window.addEventListener('resize', resize);
   resize();
 
-  function firePowerVisualsAndSim(powerId, arg, gx, gy) {
+  function firePowerVisualsAndSim(powerId, arg, gx, gy, pulseDock = true) {
     const { wx, wy, wz } = worldCoordsForGrid(gx, gy);
 
     const preMeta = sim.views().meta;
@@ -610,7 +650,7 @@ async function main() {
       resetRunState();
     }
 
-    if (powerId <= 7) powerDock.pulseButton(powerId);
+    if (pulseDock && powerId <= 7) powerDock.pulseButton(powerId);
     if (powerId === 1) {
       spawnBeamVfx.trigger(wx, wy, wz, 3);
     } else if (powerId === 7) {
@@ -653,6 +693,8 @@ async function main() {
 
   function resetIslandRun() {
     localResetSeq += 1;
+    volcanoVolleys.length = 0;
+    meteorVfx.reset();
     if (runState === 'running' && runPowersUsed > 0) {
       flushRunTelemetry(false, true);
     }
@@ -763,6 +805,31 @@ async function main() {
   let raveSmooth = 0;
   let lastFewSmooth = 0;
 
+  function updateVolcanoVolleys(dt) {
+    if (runState !== 'running') {
+      volcanoVolleys.length = 0;
+      return;
+    }
+    for (let i = volcanoVolleys.length - 1; i >= 0; i--) {
+      const volley = volcanoVolleys[i];
+      if (!volley.first) volley.delay -= dt;
+      if (volley.delay > 0) continue;
+
+      const { tx, ty } = volley.targets.pop();
+      const target = worldCoordsForGrid(tx, ty, TERRAIN_TEXEL_OFFSET);
+      const origin = worldCoordsForGrid(32, 32, TERRAIN_TEXEL_OFFSET);
+      const spawnSeq = localResetSeq;
+      audio.playMeteorLaunch();
+      meteorVfx.spawn(target.wx, target.wy, target.wz, 0.83 + Math.random() * 0.11, () => {
+        if (spawnSeq !== localResetSeq || runState !== 'running') return;
+        firePowerVisualsAndSim(3, 0, tx, ty, false);
+      }, origin, volley.first);
+      volley.first = false;
+      volley.delay += 0.12 + Math.random() * 0.06;
+      if (!volley.targets.length) volcanoVolleys.splice(i, 1);
+    }
+  }
+
   function triggerComboCelebration(comboId, gx, gy) {
     const ck = COMBO_METRIC_KEY[comboId];
     if (ck && runState === 'running') runComboCounts[ck] += 1;
@@ -781,19 +848,10 @@ async function main() {
     } else if (comboId === 4) {
       audio.playVolcanoEruption();
       terrainDirty = true;
-      meteorVfx.spawn(wx, wy, wz, 0.08, () => {});
-      const targets = [
-        [19, 21], [44, 20], [47, 36], [42, 46], [24, 46], [17, 34], [32, 16],
-      ];
-      targets.forEach(([tx, ty], idx) => {
-        setTimeout(() => {
-          const pos = worldCoordsForGrid(tx, ty);
-          audio.playMeteorLaunch();
-          meteorVfx.spawn(pos.wx, pos.wy, pos.wz, 0.30, () => {
-            audio.playMeteorImpact();
-          });
-        }, 80 + idx * 145);
-      });
+      if (runState === 'running') {
+        const targets = volcanoTargets(sim.views().grid);
+        if (targets.length) volcanoVolleys.push({ targets, delay: 0, first: true });
+      }
     } else if (comboId === 5) {
       freezeVfx.trigger(wx, wy, wz);
       freezeVfx.trigger(wx + 4.8, wy, wz + 2.8);
@@ -848,7 +906,8 @@ async function main() {
     const resetGen = meta[16];
     if (resetGen !== lastResetGen) {
       lastResetGen = resetGen;
-      lastComboSeq = (meta[28] >>> 8);
+      // Reset clears the combo counter. A new cast may already have fired since then.
+      lastComboSeq = 0;
       terrain.clearBlood();
       terrainDirty = true;
       propsDirty = true;
@@ -886,6 +945,7 @@ async function main() {
     const targetLastFew = (alive > 0 && alive <= 25) ? 1.0 : 0.0;
     lastFewSmooth += (targetLastFew - lastFewSmooth) * Math.min(1, dt * 6);
 
+    updateVolcanoVolleys(dt);
     meteorVfx.update(dt);
     lightningVfx.update(dt);
     freezeVfx.update(dt);

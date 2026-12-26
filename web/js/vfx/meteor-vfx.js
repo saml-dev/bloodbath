@@ -1,4 +1,4 @@
-// Pure WebGL2 3D falling sky-meteor VFX system for POLIS 3D Studio.
+// Pure WebGL2 3D sky meteors and volcanic bombs.
 // Zero external dependencies. Exports createMeteorVfx(gl, meteorGeom).
 
 const SUN_DIR = [0.55 / 1.0956277, 0.85 / 1.0956277, 0.42 / 1.0956277];
@@ -807,6 +807,7 @@ export function createMeteorVfx(gl, meteorGeom) {
   if (!gl) {
     return {
       spawn() {},
+      reset() {},
       update() {},
       render() {},
       getShake() { return 0; },
@@ -1147,19 +1148,40 @@ export function createMeteorVfx(gl, meteorGeom) {
     }
   }
 
-  function spawn(wx, wy, wz, flightSec = 0.45, onImpact) {
+  function burstFromCrater(x, y, z, first) {
+    shakeAmount = Math.max(shakeAmount, first ? 0.95 : 0.36);
+    spawnFire(x, y + 1, z, 0, 5, 0, 2.4, first ? 9 : 5, 0.23,
+      1, 0.78, 0.29, 1, 0, 0, 3);
+    const count = first ? 20 : 8;
+    for (let i = 0; i < count; i++) {
+      const angle = (i + rng()) * Math.PI * 2 / count;
+      const speed = 3 + rng() * 9;
+      const vx = Math.cos(angle) * speed;
+      const vz = Math.sin(angle) * speed;
+      spawnFire(x, y + 0.5, z, vx, 8 + rng() * 16, vz, 1.6, 0.3, 0.32 + rng() * 0.32,
+        1, 0.55 + rng() * 0.4, 0.12, 1, angle, 2, 2);
+      if (i % 2 === 0) {
+        spawnSmoke(x, y + 0.5, z, vx * 0.6, 4 + rng() * 5, vz * 0.6, 1.2, 4.5, 0.85,
+          0.23, 0.18, 0.15, 0.65, angle, rng() - 0.5);
+      }
+    }
+  }
+
+  function spawn(wx, wy, wz, flightSec = 0.45, onImpact, origin = null, first = false) {
     const tx = Number.isFinite(wx) ? wx : 0;
     const ty = Number.isFinite(wy) ? wy : 0;
     const tz = Number.isFinite(wz) ? wz : 0;
     const dur = Number.isFinite(flightSec) ? flightSec : 0.45;
 
-    const sx = tx + SPAWN_OFFSET[0];
-    const sy = ty + SPAWN_OFFSET[1];
-    const sz = tz + SPAWN_OFFSET[2];
-    const velDir = norm3(tx - sx, ty - sy, tz - sz, 0.35, -0.88, 0.28);
+    const sx = origin ? origin.wx : tx + SPAWN_OFFSET[0];
+    const sy = origin ? origin.wy : ty + SPAWN_OFFSET[1];
+    const sz = origin ? origin.wz : tz + SPAWN_OFFSET[2];
+    // Half gravity times flight time squared, giving ~19 units of lift at 0.9s.
+    const arc = origin ? 96 * dur * dur : 0;
+    const velDir = norm3(tx - sx, ty - sy + arc, tz - sz, 0.35, -0.88, 0.28);
 
     const meteor = {
-      sx, sy, sz,
+      sx, sy, sz, arc,
       wx: tx, wy: ty, wz: tz,
       px: sx, py: sy, pz: sz,
       velDir,
@@ -1181,7 +1203,15 @@ export function createMeteorVfx(gl, meteorGeom) {
       return;
     }
 
+    if (origin) burstFromCrater(sx, sy, sz, first);
     meteors.push(meteor);
+  }
+
+  function reset() {
+    meteors.length = fireballs.length = shockwaves.length = scorchMarks.length = debris.length = 0;
+    smokePool.particles.length = firePool.particles.length = 0;
+    smokePool.count = firePool.count = 0;
+    shakeAmount = 0;
   }
 
   function updateBillPool(pool, dt, buoyancy, drag) {
@@ -1259,11 +1289,25 @@ export function createMeteorVfx(gl, meteorGeom) {
       }
 
       const rawU = clamp(m.t / m.flightSec, 0.0, 1.0);
-      // Slight gravity acceleration on descent so slam feels heavy
-      const u = rawU * (0.72 + 0.28 * rawU);
+      // Keep sky meteors' accelerated dive. Bombs travel horizontally at
+      // constant speed with a parabolic lift that vanishes at both ends.
+      const u = m.arc ? rawU : rawU * (0.72 + 0.28 * rawU);
       m.px = m.sx + (m.wx - m.sx) * u;
-      m.py = m.sy + (m.wy - m.sy) * u;
+      m.py = m.sy + (m.wy - m.sy) * u + m.arc * u * (1 - u);
       m.pz = m.sz + (m.wz - m.sz) * u;
+      if (m.arc) {
+        // Normalize d(position)/du in place for the nose glow and wake.
+        const vx = m.wx - m.sx;
+        const vy = m.wy - m.sy + m.arc * (1 - 2 * u);
+        const vz = m.wz - m.sz;
+        const speed = Math.hypot(vx, vy, vz);
+        if (speed > 1e-6) {
+          const invSpeed = 1 / speed;
+          m.velDir[0] = vx * invSpeed;
+          m.velDir[1] = vy * invSpeed;
+          m.velDir[2] = vz * invSpeed;
+        }
+      }
 
       const spinBoost = 1.0 + rawU * 0.9;
       m.rx += m.vrx * spinBoost * dt;
@@ -1728,6 +1772,7 @@ export function createMeteorVfx(gl, meteorGeom) {
 
   return {
     spawn,
+    reset,
     update,
     render,
     getShake,
