@@ -7,18 +7,41 @@
  *   - Only /api/* invokes this Worker and the singleton SQLite Durable Object ("leaderboard-v4").
  */
 import { DurableObject } from "cloudflare:workers";
+import civWasmModule from "../web/civ.wasm";
 import { validatePlayerName } from "./name-filter.ts";
+import {
+  MAX_REPLAY_JSON_BYTES,
+  parseAndSanitizeReplay,
+  verifyReplayWithWasm,
+} from "./replay-verifier.ts";
+import {
+  generatePkcePair,
+  issueSignedRunToken,
+  parseCookies,
+  randomBase64Url,
+  sanitizeXUsername,
+  serializeCookie,
+  signCookiePayload,
+  verifyCookiePayload,
+  verifySignedRunToken,
+  type XSessionPayload,
+} from "./auth-utils.ts";
 
 interface Env {
   ISLAND_ROOM: DurableObjectNamespace<PocketIslandRoom>;
   ASSETS: Fetcher;
   METRICS_TOKEN?: string;
+  SESSION_SECRET?: string;
+  X_CLIENT_ID?: string;
+  X_CLIENT_SECRET?: string;
 }
 
 interface RawTop10Row {
   playerId: string;
   entryId: string;
   name: string;
+  xUsername: string | null;
+  xUserId: string | null;
   timeMs: number;
   powersUsed: number;
   updatedAt: number;
@@ -28,6 +51,7 @@ interface RawTop10Row {
 interface LeaderboardRow {
   rank: number;
   name: string;
+  xUsername: string | null;
   timeMs: number;
   powersUsed: number;
   updatedAt: number;
@@ -45,21 +69,23 @@ const LEADERBOARD_SINGLETON = "leaderboard-v5";
 const MIN_TIME_MS = 1200; // 1.2s anti-cheat floor for 10,000 -> 0
 const MAX_TIME_MS = 3_600_000; // 1 hour ceiling
 const MAX_BODY_BYTES = 2048;
-const MAX_SCORE_BODY_BYTES = 16384; // accommodates optional compact replay log
-const MAX_REPLAY_MOVES = 600;
-const MAX_REPLAY_JSON_BYTES = 14000;
-const MAX_REPLAY_IDLE_TICKS = 900; // 30s max idle fast-forward
-const MAX_REPLAY_TICK = 108000; // 1 hour at 30 Hz
-const ALLOWED_REPLAY_POWERS = new Set([2, 3, 4, 5, 6, 7]);
+const MAX_SCORE_BODY_BYTES = 18432; // accommodates compact replay log + signed run token
 const MAX_LEADERBOARD_ROWS = 500;
 const MAX_METRICS_PLAYERS = 25000;
 const PRUNE_EVERY_N_WRITES = 200;
 
 const WRITE_RATE_WINDOW_MS = 60_000;
 const WRITE_RATE_MAX = 20;
+const RUN_START_RATE_MAX = 60;
+const AUTH_RATE_MAX = 20;
 const NEW_PLAYER_WINDOW_MS = 3_600_000;
 const NEW_PLAYER_MAX_PER_SUBNET = 5;
 const MAX_RATE_BUCKETS = 4096;
+const MAX_USED_NONCES = 4096;
+const RUN_TOKEN_TTL_MS = 3_600_000;
+const X_SESSION_TTL_SEC = 30 * 24 * 3600;
+const X_OAUTH_COOKIE = "bb_oauth";
+const X_SESSION_COOKIE = "bb_x_session";
 
 const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof"]);
 
@@ -98,47 +124,19 @@ function makeEntryId(): string {
   return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
 }
 
-function sanitizeReplay(raw: unknown): string | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  if (obj.v !== 1) return null;
-  const rawSeed = Number(obj.seed);
-  if (!Number.isFinite(rawSeed) || !Number.isInteger(rawSeed) || rawSeed < 1 || rawSeed > 0xffffffff) {
-    return null;
-  }
-  const seed = rawSeed >>> 0;
-  const rawIdle = Number(obj.idle);
-  if (!Number.isFinite(rawIdle) || !Number.isInteger(rawIdle) || rawIdle < 0 || rawIdle > MAX_REPLAY_IDLE_TICKS) {
-    return null;
-  }
-  if (!Array.isArray(obj.moves) || obj.moves.length === 0 || obj.moves.length > MAX_REPLAY_MOVES) {
-    return null;
-  }
-  const cleanMoves: Array<[number, number, number, number, number]> = [];
-  let prevTick = 0;
-  for (const item of obj.moves) {
-    if (!Array.isArray(item) || item.length !== 5) return null;
-    const t = Number(item[0]);
-    const p = Number(item[1]);
-    const x10 = Number(item[2]);
-    const y10 = Number(item[3]);
-    const flag = Number(item[4]);
-    if (
-      !Number.isInteger(t) || t < prevTick || t > MAX_REPLAY_TICK ||
-      !Number.isInteger(p) || !ALLOWED_REPLAY_POWERS.has(p) ||
-      !Number.isInteger(x10) || x10 < 30 || x10 > 610 ||
-      !Number.isInteger(y10) || y10 < 30 || y10 > 610 ||
-      (flag !== 0 && flag !== 1) ||
-      (flag === 1 && p !== 3)
-    ) {
-      return null;
-    }
-    prevTick = t;
-    cleanMoves.push([t, p, x10, y10, flag]);
-  }
-  const json = JSON.stringify({ v: 1, seed, idle: rawIdle, moves: cleanMoves });
-  if (json.length > MAX_REPLAY_JSON_BYTES) return null;
-  return json;
+function getSigningSecret(env: Env): string {
+  return (env.SESSION_SECRET || env.METRICS_TOKEN || "").trim();
+}
+
+async function readVerifiedXSession(request: Request, env: Env): Promise<XSessionPayload | null> {
+  const secret = getSigningSecret(env);
+  if (!secret) return null;
+  const cookies = parseCookies(request.headers.get("Cookie"));
+  const payload = await verifyCookiePayload<XSessionPayload>(secret, cookies[X_SESSION_COOKIE]);
+  if (!payload || typeof payload.xId !== "string" || !/^\d{1,30}$/.test(payload.xId)) return null;
+  const username = sanitizeXUsername(payload.xUsername);
+  if (!username) return null;
+  return { xId: payload.xId, xUsername: username, exp: Number(payload.exp || 0) };
 }
 
 function clampInt(raw: unknown, min: number, max: number): number {
@@ -293,6 +291,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
   private schemaReady = false;
   private lbCache: LeaderboardCache | null = null;
   private telemetryWrites = 0;
+  private nonceWrites = 0;
   private readonly writeBuckets = new Map<string, { count: number; resetAt: number }>();
   private readonly newPlayerBuckets = new Map<string, { count: number; resetAt: number }>();
 
@@ -378,17 +377,74 @@ export class PocketIslandRoom extends DurableObject<Env> {
         device TEXT NOT NULL
       );
     `);
-    // Additive migration for deterministic Top-10 replays on existing leaderboard-v4
+    // Additive migration for deterministic Top-10 replays & verified X handles
     try {
       this.ctx.storage.sql.exec(`ALTER TABLE leaderboard ADD COLUMN entry_id TEXT`);
     } catch {}
     try {
       this.ctx.storage.sql.exec(`ALTER TABLE leaderboard ADD COLUMN replay_json TEXT`);
     } catch {}
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE leaderboard ADD COLUMN x_username TEXT`);
+    } catch {}
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE leaderboard ADD COLUMN x_user_id TEXT`);
+    } catch {}
     this.ctx.storage.sql.exec(
       `CREATE INDEX IF NOT EXISTS idx_leaderboard_entry_id ON leaderboard (entry_id)`,
     );
+    this.ctx.storage.sql.exec(
+      `CREATE INDEX IF NOT EXISTS idx_leaderboard_x_user_id ON leaderboard (x_user_id)`,
+    );
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS used_nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_used_nonces_exp ON used_nonces (expires_at ASC);
+    `);
     this.schemaReady = true;
+  }
+
+  private isNonceUsed(nonce: string, now: number): boolean {
+    const rows = this.ctx.storage.sql
+      .exec<{ expires_at: number }>(`SELECT expires_at FROM used_nonces WHERE nonce = ?`, nonce)
+      .toArray();
+    return rows.length > 0 && Number(rows[0]!.expires_at) > now;
+  }
+
+  private recordNonceUsed(nonce: string, now: number): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO used_nonces (nonce, expires_at) VALUES (?, ?)`,
+      nonce,
+      now + RUN_TOKEN_TTL_MS,
+    );
+    if ((++this.nonceWrites % 50) === 0) {
+      this.ctx.storage.sql.exec(`DELETE FROM used_nonces WHERE expires_at <= ?`, now);
+    }
+  }
+
+  private deduplicateXAccount(xId: string, keepPlayerId: string, xUsername: string): string {
+    const rows = this.ctx.storage.sql
+      .exec<{ player_id: string; time_ms: number }>(
+        `SELECT player_id, time_ms FROM leaderboard WHERE x_user_id = ? OR player_id = ? ORDER BY time_ms ASC, updated_at ASC`,
+        xId,
+        keepPlayerId,
+      )
+      .toArray();
+    if (rows.length === 0) return keepPlayerId;
+    const winnerId = rows[0]!.player_id;
+    for (let i = 1; i < rows.length; i++) {
+      this.ctx.storage.sql.exec(`DELETE FROM leaderboard WHERE player_id = ?`, rows[i]!.player_id);
+    }
+    this.ctx.storage.sql.exec(
+      `UPDATE leaderboard SET x_user_id = ?, x_username = ?, name = ? WHERE player_id = ?`,
+      xId,
+      xUsername,
+      `@${xUsername}`,
+      winnerId,
+    );
+    return winnerId;
   }
 
   private getLeaderboardCache(): LeaderboardCache {
@@ -399,12 +455,14 @@ export class PocketIslandRoom extends DurableObject<Env> {
         player_id: string;
         entry_id: string | null;
         name: string;
+        x_username: string | null;
+        x_user_id: string | null;
         time_ms: number;
         powers_used: number;
         updated_at: number;
         replay_json: string | null;
       }>(
-        `SELECT player_id, entry_id, name, time_ms, powers_used, updated_at, replay_json
+        `SELECT player_id, entry_id, name, x_username, x_user_id, time_ms, powers_used, updated_at, replay_json
          FROM leaderboard
          ORDER BY time_ms ASC, updated_at ASC
          LIMIT 10`,
@@ -414,10 +472,12 @@ export class PocketIslandRoom extends DurableObject<Env> {
       playerId: r.player_id,
       entryId: r.entry_id || "",
       name: r.name,
+      xUsername: r.x_username ? sanitizeXUsername(r.x_username) || null : null,
+      xUserId: typeof r.x_user_id === "string" && r.x_user_id.length > 0 ? r.x_user_id : null,
       timeMs: Number(r.time_ms),
       powersUsed: Number(r.powers_used),
       updatedAt: Number(r.updated_at),
-      replayJson: typeof r.replay_json === "string" && r.replay_json.length > 0 ? r.replay_json : null,
+      replayJson: typeof r.replay_json === "string" && r.replay_json.length > 0 && r.replay_json.length <= MAX_REPLAY_JSON_BYTES ? r.replay_json : null,
     }));
     const countRow = this.ctx.storage.sql
       .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
@@ -428,7 +488,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
     return this.lbCache;
   }
 
-  private formatPublicTop10(callerPlayerId = ""): {
+  private formatPublicTop10(callerPlayerId = "", callerXId = ""): {
     top10: LeaderboardRow[];
     totalPlayers: number;
     tenthMs: number | null;
@@ -438,10 +498,11 @@ export class PocketIslandRoom extends DurableObject<Env> {
       top10: cache.rawTop10.map((r, idx) => ({
         rank: idx + 1,
         name: r.name,
+        xUsername: r.xUsername,
         timeMs: r.timeMs,
         powersUsed: r.powersUsed,
         updatedAt: r.updatedAt,
-        isMe: Boolean(callerPlayerId && r.playerId === callerPlayerId),
+        isMe: Boolean((callerPlayerId && r.playerId === callerPlayerId) || (callerXId && r.xUserId === callerXId)),
         replayId: r.replayJson && r.entryId ? r.entryId : null,
       })),
       totalPlayers: cache.totalPlayers,
@@ -806,7 +867,8 @@ export class PocketIslandRoom extends DurableObject<Env> {
 
     if (request.method === "GET" && (url.pathname === "/api/leaderboard" || url.pathname === "/api/status")) {
       const callerId = sanitizePlayerId(request.headers.get("X-Player-Id"));
-      const { top10, totalPlayers, tenthMs } = this.formatPublicTop10(callerId);
+      const xSession = await readVerifiedXSession(request, this.env);
+      const { top10, totalPlayers, tenthMs } = this.formatPublicTop10(callerId, xSession?.xId ?? "");
       return jsonResponse({ ok: true, top10, totalPlayers, tenthMs });
     }
 
@@ -828,6 +890,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
         entry: {
           rank: idx + 1,
           name: row.name,
+          xUsername: row.xUsername,
           timeMs: row.timeMs,
           powersUsed: row.powersUsed,
         },
@@ -859,6 +922,29 @@ export class PocketIslandRoom extends DurableObject<Env> {
       return jsonResponse({ ok: recorded }, recorded ? 200 : 400);
     }
 
+    if (request.method === "POST" && url.pathname === "/api/auth/link") {
+      if (!checkBucketMap(this.writeBuckets, subnet, WRITE_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
+        return jsonResponse({ ok: false, error: "Too many requests." }, 429);
+      }
+      const xSession = await readVerifiedXSession(request, this.env);
+      if (!xSession) return jsonResponse({ ok: false, error: "Not signed in with X." }, 401);
+      const read = await readBoundedText(request, MAX_BODY_BYTES);
+      if (!read.ok) return jsonResponse({ ok: false, error: read.error }, read.status);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(read.text);
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid JSON." }, 400);
+      }
+      const playerId = sanitizePlayerId((parsed as Record<string, unknown>)?.playerId);
+      if (!playerId) return jsonResponse({ ok: false, error: "Invalid player ID." }, 400);
+
+      const winnerId = this.deduplicateXAccount(xSession.xId, playerId, xSession.xUsername);
+      this.lbCache = null;
+      const { top10, totalPlayers } = this.formatPublicTop10(winnerId, xSession.xId);
+      return jsonResponse({ ok: true, xUsername: xSession.xUsername, top10, totalPlayers });
+    }
+
     if (request.method === "POST" && (url.pathname === "/api/score" || url.pathname === "/api/rename")) {
       if (!checkBucketMap(this.writeBuckets, subnet, WRITE_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
         return jsonResponse({ ok: false, error: "Too many requests." }, 429);
@@ -882,25 +968,38 @@ export class PocketIslandRoom extends DurableObject<Env> {
         return jsonResponse({ ok: false, error: "Invalid player ID." }, 400);
       }
 
-      const nameCheck = validatePlayerName(body.name);
-      if (!nameCheck.ok) {
-        return jsonResponse({ ok: false, error: nameCheck.error || "Please choose a different name." }, 400);
+      // Check verified X session cookie directly inside DO (never trust client headers/body)
+      const xSession = await readVerifiedXSession(request, this.env);
+      const displayName = xSession ? `@${xSession.xUsername}` : "";
+      let finalName = displayName;
+      if (!xSession) {
+        const nameCheck = validatePlayerName(body.name);
+        if (!nameCheck.ok) {
+          return jsonResponse({ ok: false, error: nameCheck.error || "Please choose a different name." }, 400);
+        }
+        finalName = nameCheck.name;
       }
 
       const now = Date.now();
 
       if (url.pathname === "/api/rename") {
-        this.ctx.storage.sql.exec(
-          `UPDATE leaderboard SET name = ? WHERE player_id = ?`,
-          nameCheck.name,
-          playerId,
-        );
+        let effectiveId = playerId;
+        if (xSession) {
+          effectiveId = this.deduplicateXAccount(xSession.xId, playerId, xSession.xUsername);
+        } else {
+          this.ctx.storage.sql.exec(
+            `UPDATE leaderboard SET name = ?, x_username = NULL, x_user_id = NULL WHERE player_id = ?`,
+            finalName,
+            playerId,
+          );
+        }
         this.lbCache = null;
-        const { top10, totalPlayers } = this.formatPublicTop10(playerId);
-        const my = this.queryRankForPlayer(playerId);
+        const { top10, totalPlayers } = this.formatPublicTop10(effectiveId, xSession?.xId ?? "");
+        const my = this.queryRankForPlayer(effectiveId);
         return jsonResponse({
           ok: true,
-          name: nameCheck.name,
+          name: finalName,
+          xUsername: xSession?.xUsername ?? null,
           rank: my?.rank ?? null,
           bestMs: my?.timeMs ?? null,
           top10,
@@ -912,71 +1011,137 @@ export class PocketIslandRoom extends DurableObject<Env> {
       if (!Number.isFinite(rawTime) || !Number.isInteger(rawTime) || rawTime < MIN_TIME_MS || rawTime > MAX_TIME_MS) {
         return jsonResponse({ ok: false, error: "Invalid run time." }, 400);
       }
-      const rawPowers = Number(body.powersUsed);
-      const powersUsed = Number.isFinite(rawPowers) ? Math.max(0, Math.min(99999, Math.trunc(rawPowers))) : 0;
-      const replayJson = sanitizeReplay(body.replay);
 
+      // ── Anti-Spoof Layer 1: Verify server-issued HMAC run token + pre-check wall-clock BEFORE Wasm ──
+      const secret = getSigningSecret(this.env);
+      if (!secret) {
+        return jsonResponse({ ok: false, error: "Server verification unavailable." }, 503);
+      }
+      const token = await verifySignedRunToken(secret, body.runToken, RUN_TOKEN_TTL_MS);
+      if (!token) {
+        return jsonResponse({ ok: false, error: "Invalid or expired run session. Please start a fresh run." }, 400);
+      }
+
+      const sanitized = parseAndSanitizeReplay(body.replay);
+      if (!sanitized || sanitized.replay.seed !== token.seed) {
+        return jsonResponse({ ok: false, error: "Missing or mismatched run replay." }, 400);
+      }
+
+      // Pre-check wall-clock elapsed against lastMoveTick BEFORE executing Wasm (blocks zero-wait CPU DoS!)
+      const lastMoveTick = sanitized.replay.moves[sanitized.replay.moves.length - 1]![0];
+      const minExpectedMs = Math.round((lastMoveTick / 30) * 1000);
+      const wallElapsedMs = now - token.issuedAt;
+      if (wallElapsedMs < Math.max(MIN_TIME_MS, minExpectedMs) - 1500) {
+        return jsonResponse({ ok: false, error: "Run timing could not be verified." }, 400);
+      }
+      if (rawTime < minExpectedMs - 300) {
+        return jsonResponse({ ok: false, error: "Submitted time does not match run duration." }, 400);
+      }
+
+      if (this.isNonceUsed(token.nonce, now)) {
+        return jsonResponse({ ok: false, error: "This run has already been submitted." }, 409);
+      }
+
+      // Check brand-new player Sybil rate limit BEFORE burning Wasm CPU or consuming nonce
+      const lookupByX = xSession
+        ? this.ctx.storage.sql
+            .exec<{ player_id: string; time_ms: number; entry_id: string | null }>(
+              `SELECT player_id, time_ms, entry_id FROM leaderboard WHERE x_user_id = ?`,
+              xSession.xId,
+            )
+            .toArray()
+        : [];
+      const effectivePlayerId = lookupByX.length > 0 ? lookupByX[0]!.player_id : playerId;
       const existing = this.ctx.storage.sql
         .exec<{ time_ms: number; entry_id: string | null }>(
           `SELECT time_ms, entry_id FROM leaderboard WHERE player_id = ?`,
-          playerId,
+          effectivePlayerId,
         )
         .toArray();
 
-      let isNewBest = false;
-      if (existing.length === 0) {
-        // Strict per-subnet Sybil throttle on brand-new leaderboard player IDs
-        if (!checkBucketMap(this.newPlayerBuckets, subnet, NEW_PLAYER_MAX_PER_SUBNET, NEW_PLAYER_WINDOW_MS)) {
-          return jsonResponse({ ok: false, error: "Too many new players from this network. Try again later." }, 429);
-        }
-        this.ctx.storage.sql.exec(
-          `INSERT INTO leaderboard (player_id, entry_id, name, time_ms, powers_used, created_at, updated_at, replay_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          playerId,
-          makeEntryId(),
-          nameCheck.name,
-          rawTime,
-          powersUsed,
-          now,
-          now,
-          replayJson,
-        );
-        isNewBest = true;
-      } else if (rawTime < Number(existing[0]!.time_ms)) {
-        const entryId = existing[0]!.entry_id || makeEntryId();
-        this.ctx.storage.sql.exec(
-          `UPDATE leaderboard SET entry_id = ?, name = ?, time_ms = ?, powers_used = ?, updated_at = ?, replay_json = ?
-           WHERE player_id = ?`,
-          entryId,
-          nameCheck.name,
-          rawTime,
-          powersUsed,
-          now,
-          replayJson,
-          playerId,
-        );
-        isNewBest = true;
-      } else {
-        // Keep faster personal best & its replay, still honor updated name
-        this.ctx.storage.sql.exec(
-          `UPDATE leaderboard SET name = ? WHERE player_id = ?`,
-          nameCheck.name,
-          playerId,
-        );
+      if (existing.length === 0 && !checkBucketMap(this.newPlayerBuckets, subnet, NEW_PLAYER_MAX_PER_SUBNET, NEW_PLAYER_WINDOW_MS)) {
+        return jsonResponse({ ok: false, error: "Too many new players from this network. Try again later." }, 429);
       }
+
+      // ── Anti-Spoof Layer 2: Deterministic Blood Wasm server-side replay verification ──
+      const verified = verifyReplayWithWasm(civWasmModule, sanitized.replay);
+      if (!verified.ok) {
+        return jsonResponse({ ok: false, error: verified.error }, 400);
+      }
+      if (wallElapsedMs < verified.simTimeMs - 1500) {
+        return jsonResponse({ ok: false, error: "Run timing could not be verified." }, 400);
+      }
+      if (rawTime < verified.simTimeMs - 300) {
+        return jsonResponse({ ok: false, error: "Submitted time does not match simulation." }, 400);
+      }
+
+      // Authoritative run time directly from deterministic Blood Wasm finish tick (zero client shave!)
+      const verifiedTimeMs = Math.max(MIN_TIME_MS, verified.simTimeMs);
+      const powersUsed = verified.verifiedPowersUsed;
+      const replayJson = sanitized.json;
+
+      let isNewBest = false;
+      this.ctx.storage.transactionSync(() => {
+        this.recordNonceUsed(token.nonce, now);
+        if (existing.length === 0) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO leaderboard (player_id, entry_id, name, x_username, x_user_id, time_ms, powers_used, created_at, updated_at, replay_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            effectivePlayerId,
+            makeEntryId(),
+            finalName,
+            xSession?.xUsername ?? null,
+            xSession?.xId ?? null,
+            verifiedTimeMs,
+            powersUsed,
+            now,
+            now,
+            replayJson,
+          );
+          isNewBest = true;
+        } else if (verifiedTimeMs < Number(existing[0]!.time_ms)) {
+          const entryId = existing[0]!.entry_id || makeEntryId();
+          this.ctx.storage.sql.exec(
+            `UPDATE leaderboard SET entry_id = ?, name = ?, x_username = ?, x_user_id = ?, time_ms = ?, powers_used = ?, updated_at = ?, replay_json = ?
+             WHERE player_id = ?`,
+            entryId,
+            finalName,
+            xSession?.xUsername ?? null,
+            xSession?.xId ?? null,
+            verifiedTimeMs,
+            powersUsed,
+            now,
+            replayJson,
+            effectivePlayerId,
+          );
+          isNewBest = true;
+        } else {
+          this.ctx.storage.sql.exec(
+            `UPDATE leaderboard SET name = ?, x_username = ?, x_user_id = ? WHERE player_id = ?`,
+            finalName,
+            xSession?.xUsername ?? null,
+            xSession?.xId ?? null,
+            effectivePlayerId,
+          );
+        }
+        if (xSession) {
+          this.deduplicateXAccount(xSession.xId, effectivePlayerId, xSession.xUsername);
+        }
+      });
 
       if (isNewBest) {
         this.pruneLeaderboardTail();
       }
       this.lbCache = null;
-      const my = this.queryRankForPlayer(playerId);
-      const runRank = isNewBest ? (my?.rank ?? this.queryRankForTime(rawTime)) : this.queryRankForTime(rawTime);
-      const { top10, totalPlayers } = this.formatPublicTop10(playerId);
+      const my = this.queryRankForPlayer(effectivePlayerId);
+      const runRank = isNewBest ? (my?.rank ?? this.queryRankForTime(verifiedTimeMs)) : this.queryRankForTime(verifiedTimeMs);
+      const { top10, totalPlayers } = this.formatPublicTop10(effectivePlayerId, xSession?.xId ?? "");
       return jsonResponse({
         ok: true,
-        name: nameCheck.name,
-        timeMs: rawTime,
-        bestMs: my?.timeMs ?? rawTime,
+        name: finalName,
+        xUsername: xSession?.xUsername ?? null,
+        timeMs: verifiedTimeMs,
+        bestMs: my?.timeMs ?? verifiedTimeMs,
         rank: my?.rank ?? runRank,
         runRank,
         isTop10: runRank <= 10,
@@ -991,10 +1156,175 @@ export class PocketIslandRoom extends DurableObject<Env> {
 }
 
 const edgeWriteBuckets = new Map<string, { count: number; resetAt: number }>();
+const edgeRunStartBuckets = new Map<string, { count: number; resetAt: number }>();
+const edgeAuthBuckets = new Map<string, { count: number; resetAt: number }>();
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const isHttps = url.protocol === "https:";
+
+    // ── Edge-only Signed Run Start Challenge (0 DO invocations, 0 SQLite reads) ──
+    if (url.pathname === "/api/run/start") {
+      if (request.method !== "GET") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+      }
+      const subnet = normalizeClientSubnet(request.headers.get("CF-Connecting-IP"));
+      if (!checkBucketMap(edgeRunStartBuckets, subnet, RUN_START_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
+        return jsonResponse({ ok: false, error: "Too many requests." }, 429);
+      }
+      const secret = getSigningSecret(env);
+      if (!secret) {
+        return jsonResponse({ ok: false, error: "Verification unavailable." }, 503);
+      }
+      const token = await issueSignedRunToken(secret);
+      return jsonResponse({ ok: true, token });
+    }
+
+    // ── Edge-only X OAuth 2.0 PKCE Session & Auth Flow ──
+    if (url.pathname === "/api/auth/me") {
+      if (request.method !== "GET") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+      }
+      const session = await readVerifiedXSession(request, env);
+      const xEnabled = Boolean(env.X_CLIENT_ID && env.X_CLIENT_SECRET && getSigningSecret(env));
+      return jsonResponse({
+        ok: true,
+        xEnabled,
+        xUser: session ? { username: session.xUsername } : null,
+      });
+    }
+
+    if (url.pathname === "/api/auth/x/start") {
+      if (request.method !== "GET") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+      }
+      const subnet = normalizeClientSubnet(request.headers.get("CF-Connecting-IP"));
+      if (!checkBucketMap(edgeAuthBuckets, subnet, AUTH_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
+        return new Response("Too many auth requests. Try again shortly.", { status: 429 });
+      }
+      const secret = getSigningSecret(env);
+      const clientId = (env.X_CLIENT_ID || "").trim();
+      if (!secret || !clientId || !(env.X_CLIENT_SECRET || "").trim()) {
+        return Response.redirect(`${url.origin}/?x_auth=unavailable`, 302);
+      }
+      const state = randomBase64Url(20);
+      const { verifier, challenge } = await generatePkcePair();
+      const redirectUri = `${url.origin}/api/auth/x/callback`;
+      const oauthCookie = await signCookiePayload(secret, {
+        state,
+        verifier,
+        redirectUri,
+        exp: Date.now() + 10 * 60_000,
+      });
+      const authUrl = new URL("https://x.com/i/oauth2/authorize");
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("client_id", clientId);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("scope", "users.read tweet.read");
+      authUrl.searchParams.set("state", state);
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+
+      const headers = new Headers({ Location: authUrl.toString(), "Cache-Control": "no-store" });
+      headers.append("Set-Cookie", serializeCookie(X_OAUTH_COOKIE, oauthCookie, { maxAge: 600, secure: isHttps, sameSite: "Lax" }));
+      return new Response(null, { status: 302, headers });
+    }
+
+    if (url.pathname === "/api/auth/x/callback") {
+      if (request.method !== "GET") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+      }
+      const clearOauth = serializeCookie(X_OAUTH_COOKIE, "", { maxAge: 0, secure: isHttps, sameSite: "Lax" });
+      const failRedirect = (reason: string) => {
+        const h = new Headers({ Location: `${url.origin}/?x_auth=${reason}`, "Cache-Control": "no-store" });
+        h.append("Set-Cookie", clearOauth);
+        return new Response(null, { status: 302, headers: h });
+      };
+
+      const secret = getSigningSecret(env);
+      const clientId = (env.X_CLIENT_ID || "").trim();
+      const clientSecret = (env.X_CLIENT_SECRET || "").trim();
+      if (!secret || !clientId || !clientSecret) return failRedirect("unavailable");
+
+      const code = url.searchParams.get("code") || "";
+      const state = url.searchParams.get("state") || "";
+      if (!code || !state) return failRedirect("cancelled");
+
+      const cookies = parseCookies(request.headers.get("Cookie"));
+      const oauthState = await verifyCookiePayload<{
+        state: string;
+        verifier: string;
+        redirectUri: string;
+        exp: number;
+      }>(secret, cookies[X_OAUTH_COOKIE]);
+      if (!oauthState || oauthState.state !== state || !oauthState.verifier) {
+        return failRedirect("state_error");
+      }
+
+      try {
+        const basic = btoa(`${clientId}:${clientSecret}`);
+        const tokenResp = await fetch("https://api.x.com/2/oauth2/token", {
+          method: "POST",
+          headers: {
+            Authorization: `Basic ${basic}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            code,
+            grant_type: "authorization_code",
+            redirect_uri: oauthState.redirectUri,
+            code_verifier: oauthState.verifier,
+          }),
+        });
+        if (!tokenResp.ok) return failRedirect("token_error");
+        const tokenData = (await tokenResp.json()) as { access_token?: string };
+        const accessToken = tokenData?.access_token;
+        if (!accessToken) return failRedirect("token_error");
+
+        const meResp = await fetch("https://api.x.com/2/users/me", {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!meResp.ok) return failRedirect("profile_error");
+        const meData = (await meResp.json()) as { data?: { id?: string; username?: string } };
+        const xId = typeof meData?.data?.id === "string" ? meData.data.id.trim() : "";
+        const xUsername = sanitizeXUsername(meData?.data?.username);
+        if (!xId || !/^\d{1,30}$/.test(xId) || !xUsername) {
+          return failRedirect("profile_error");
+        }
+
+        const sessionVal = await signCookiePayload(secret, {
+          xId,
+          xUsername,
+          exp: Date.now() + X_SESSION_TTL_SEC * 1000,
+        });
+        const headers = new Headers({
+          Location: `${url.origin}/?x_auth=ok`,
+          "Cache-Control": "no-store",
+        });
+        headers.append("Set-Cookie", clearOauth);
+        headers.append("Set-Cookie", serializeCookie(X_SESSION_COOKIE, sessionVal, {
+          maxAge: X_SESSION_TTL_SEC,
+          secure: isHttps,
+          sameSite: "Lax",
+        }));
+        return new Response(null, { status: 302, headers });
+      } catch {
+        return failRedirect("network_error");
+      }
+    }
+
+    if (url.pathname === "/api/auth/logout") {
+      if (request.method !== "POST") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+      }
+      if (!isSameOriginPost(request, url)) {
+        return jsonResponse({ ok: false, error: "Forbidden." }, 403);
+      }
+      const headers = jsonHeaders();
+      headers.append("Set-Cookie", serializeCookie(X_SESSION_COOKIE, "", { maxAge: 0, secure: isHttps, sameSite: "Lax" }));
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+    }
 
     if (url.pathname === "/api/metrics") {
       if (request.method !== "GET" || !(await isAuthorizedMetricsRequest(request, env))) {
@@ -1013,6 +1343,8 @@ export default {
       const fwdHeaders = new Headers();
       const xpid = request.headers.get("X-Player-Id");
       if (xpid) fwdHeaders.set("X-Player-Id", xpid);
+      const cookie = request.headers.get("Cookie");
+      if (cookie) fwdHeaders.set("Cookie", cookie);
       fwdHeaders.set("X-Client-Subnet", subnet);
       const id = env.ISLAND_ROOM.idFromName(LEADERBOARD_SINGLETON);
       const stub = env.ISLAND_ROOM.get(id);
@@ -1037,7 +1369,8 @@ export default {
     if (
       url.pathname === "/api/score" ||
       url.pathname === "/api/rename" ||
-      url.pathname === "/api/telemetry"
+      url.pathname === "/api/telemetry" ||
+      url.pathname === "/api/auth/link"
     ) {
       if (request.method !== "POST") {
         return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
@@ -1055,10 +1388,34 @@ export default {
       if (!read.ok) {
         return jsonResponse({ ok: false, error: read.error }, read.status);
       }
+
+      // Pre-validate signed runToken + replay bounds + wall-clock elapsed at edge BEFORE waking DO
+      if (url.pathname === "/api/score") {
+        const secret = getSigningSecret(env);
+        let pre: unknown;
+        try { pre = JSON.parse(read.text); } catch { return jsonResponse({ ok: false, error: "Invalid JSON." }, 400); }
+        const preObj = pre as Record<string, unknown>;
+        const tok = secret ? await verifySignedRunToken(secret, preObj?.runToken, RUN_TOKEN_TTL_MS) : null;
+        if (!tok) {
+          return jsonResponse({ ok: false, error: "Invalid or expired run session. Please start a fresh run." }, 400);
+        }
+        const san = parseAndSanitizeReplay(preObj?.replay);
+        if (!san || san.replay.seed !== tok.seed) {
+          return jsonResponse({ ok: false, error: "Missing or mismatched run replay." }, 400);
+        }
+        const lastTick = san.replay.moves[san.replay.moves.length - 1]![0];
+        const minMs = Math.max(MIN_TIME_MS, Math.round((lastTick / 30) * 1000));
+        if (Date.now() - tok.issuedAt < minMs - 1500) {
+          return jsonResponse({ ok: false, error: "Run timing could not be verified." }, 400);
+        }
+      }
+
       const fwdHeaders = new Headers({
         "Content-Type": "application/json; charset=utf-8",
         "X-Client-Subnet": subnet,
       });
+      const cookie = request.headers.get("Cookie");
+      if (cookie) fwdHeaders.set("Cookie", cookie);
       const id = env.ISLAND_ROOM.idFromName(LEADERBOARD_SINGLETON);
       const stub = env.ISLAND_ROOM.get(id);
       return stub.fetch(new Request(request.url, {

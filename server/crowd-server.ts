@@ -2,6 +2,19 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
 import { validatePlayerName } from "./name-filter.ts";
+import { parseAndSanitizeReplay, verifyReplayWithWasm } from "./replay-verifier.ts";
+import {
+  generatePkcePair,
+  issueSignedRunToken,
+  parseCookies,
+  randomBase64Url,
+  sanitizeXUsername,
+  serializeCookie,
+  signCookiePayload,
+  verifyCookiePayload,
+  verifySignedRunToken,
+  type XSessionPayload,
+} from "./auth-utils.ts";
 
 const PORT = Number(process.env.PORT ?? 3456);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -9,18 +22,56 @@ const WEB_ROOT = resolve(import.meta.dir, "..", "web");
 const LB_FILE = resolve(import.meta.dir, "local-leaderboard.json");
 const METRICS_FILE = resolve(import.meta.dir, "local-metrics.json");
 const TOKEN_FILE = resolve(process.env.HOME || "", ".config/bloodbath/metrics-token");
+const X_OAUTH_FILE = resolve(process.env.HOME || "", ".config/bloodbath/x-oauth.json");
+const civWasmModule = new WebAssembly.Module(readFileSync(resolve(WEB_ROOT, "civ.wasm")));
+
 const MIN_TIME_MS = 1200;
 const MAX_TIME_MS = 3_600_000;
 const MAX_BODY_BYTES = 2048;
-const MAX_SCORE_BODY_BYTES = 16384;
-const MAX_REPLAY_MOVES = 600;
-const MAX_REPLAY_JSON_BYTES = 14000;
-const MAX_REPLAY_IDLE_TICKS = 900;
-const MAX_REPLAY_TICK = 108000;
-const ALLOWED_REPLAY_POWERS = new Set([2, 3, 4, 5, 6, 7]);
+const MAX_SCORE_BODY_BYTES = 18432;
 const MAX_STORED_ENTRIES = 500;
 const MAX_TRACKED_PLAYERS = 25_000;
+const RUN_TOKEN_TTL_MS = 3_600_000;
+const X_SESSION_TTL_SEC = 30 * 24 * 3600;
+const X_OAUTH_COOKIE = "bb_oauth";
+const X_SESSION_COOKIE = "bb_x_session";
 const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof"]);
+
+function readLocalOAuthConfig(): { clientId: string; clientSecret: string; sessionSecret: string } {
+  let fileCfg: Partial<{ clientId: string; clientSecret: string; sessionSecret: string }> = {};
+  try {
+    if (existsSync(X_OAUTH_FILE)) fileCfg = JSON.parse(readFileSync(X_OAUTH_FILE, "utf8"));
+  } catch {}
+  return {
+    clientId: (process.env.X_CLIENT_ID || fileCfg.clientId || "").trim(),
+    clientSecret: (process.env.X_CLIENT_SECRET || fileCfg.clientSecret || "").trim(),
+    sessionSecret: (process.env.SESSION_SECRET || fileCfg.sessionSecret || readLocalMetricsToken() || "dev-local-session-secret").trim(),
+  };
+}
+
+const usedNonces = new Map<string, number>();
+function consumeNonce(nonce: string, now: number): boolean {
+  const exp = usedNonces.get(nonce);
+  if (exp !== undefined && exp > now) return false;
+  if (exp !== undefined) usedNonces.delete(nonce);
+  if (usedNonces.size >= 4096) {
+    const oldest = usedNonces.keys().next().value;
+    if (oldest !== undefined) usedNonces.delete(oldest);
+  }
+  usedNonces.set(nonce, now + RUN_TOKEN_TTL_MS);
+  return true;
+}
+
+async function readLocalXSession(req: Request): Promise<XSessionPayload | null> {
+  const { sessionSecret } = readLocalOAuthConfig();
+  if (!sessionSecret) return null;
+  const cookies = parseCookies(req.headers.get("Cookie"));
+  const payload = await verifyCookiePayload<XSessionPayload>(sessionSecret, cookies[X_SESSION_COOKIE]);
+  if (!payload || typeof payload.xId !== "string" || !/^\d{1,30}$/.test(payload.xId)) return null;
+  const username = sanitizeXUsername(payload.xUsername);
+  if (!username) return null;
+  return { xId: payload.xId, xUsername: username, exp: Number(payload.exp || 0) };
+}
 
 function sanitizeEntryId(raw: unknown): string {
   if (typeof raw !== "string") return "";
@@ -31,43 +82,6 @@ function sanitizeEntryId(raw: unknown): string {
 
 function makeEntryId(): string {
   return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
-}
-
-function sanitizeReplay(raw: unknown): string | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  if (obj.v !== 1) return null;
-  const rawSeed = Number(obj.seed);
-  if (!Number.isFinite(rawSeed) || !Number.isInteger(rawSeed) || rawSeed < 1 || rawSeed > 0xffffffff) return null;
-  const seed = rawSeed >>> 0;
-  const rawIdle = Number(obj.idle);
-  if (!Number.isFinite(rawIdle) || !Number.isInteger(rawIdle) || rawIdle < 0 || rawIdle > MAX_REPLAY_IDLE_TICKS) return null;
-  if (!Array.isArray(obj.moves) || obj.moves.length === 0 || obj.moves.length > MAX_REPLAY_MOVES) return null;
-  const cleanMoves: Array<[number, number, number, number, number]> = [];
-  let prevTick = 0;
-  for (const item of obj.moves) {
-    if (!Array.isArray(item) || item.length !== 5) return null;
-    const t = Number(item[0]);
-    const p = Number(item[1]);
-    const x10 = Number(item[2]);
-    const y10 = Number(item[3]);
-    const flag = Number(item[4]);
-    if (
-      !Number.isInteger(t) || t < prevTick || t > MAX_REPLAY_TICK ||
-      !Number.isInteger(p) || !ALLOWED_REPLAY_POWERS.has(p) ||
-      !Number.isInteger(x10) || x10 < 30 || x10 > 610 ||
-      !Number.isInteger(y10) || y10 < 30 || y10 > 610 ||
-      (flag !== 0 && flag !== 1) ||
-      (flag === 1 && p !== 3)
-    ) {
-      return null;
-    }
-    prevTick = t;
-    cleanMoves.push([t, p, x10, y10, flag]);
-  }
-  const json = JSON.stringify({ v: 1, seed, idle: rawIdle, moves: cleanMoves });
-  if (json.length > MAX_REPLAY_JSON_BYTES) return null;
-  return json;
 }
 
 function clampInt(raw: unknown, min: number, max: number): number {
@@ -184,6 +198,8 @@ interface StoredEntry {
   playerId: string;
   entryId: string;
   name: string;
+  xUsername?: string | null;
+  xUserId?: string | null;
   timeMs: number;
   powersUsed: number;
   createdAt: number;
@@ -263,16 +279,28 @@ function sortedEntries(): StoredEntry[] {
   return Array.from(store.values()).sort((a, b) => (a.timeMs - b.timeMs) || (a.updatedAt - b.updatedAt));
 }
 
-function getTop10(callerPlayerId = "") {
+function getTop10(callerPlayerId = "", callerXId = "") {
   return sortedEntries().slice(0, 10).map((r, idx) => ({
     rank: idx + 1,
     name: r.name,
+    xUsername: r.xUsername ? sanitizeXUsername(r.xUsername) || null : null,
     timeMs: r.timeMs,
     powersUsed: r.powersUsed,
     updatedAt: r.updatedAt,
-    isMe: Boolean(callerPlayerId && r.playerId === callerPlayerId),
+    isMe: Boolean((callerPlayerId && r.playerId === callerPlayerId) || (callerXId && r.xUserId === callerXId)),
     replayId: r.replayJson && r.entryId ? r.entryId : null,
   }));
+}
+
+function deduplicateLocalX(xId: string, keepPlayerId: string, xUsername: string): string {
+  const matching = sortedEntries().filter((r) => r.xUserId === xId || r.playerId === keepPlayerId);
+  if (matching.length === 0) return keepPlayerId;
+  const winner = matching[0]!;
+  for (let i = 1; i < matching.length; i++) store.delete(matching[i]!.playerId);
+  winner.xUserId = xId;
+  winner.xUsername = xUsername;
+  winner.name = `@${xUsername}`;
+  return winner.playerId;
 }
 
 function sanitizePlayerId(raw: unknown): string {
@@ -428,9 +456,135 @@ const server = Bun.serve({
       return jsonResp({ ok: true });
     }
 
+    if (req.method === "GET" && url.pathname === "/api/run/start") {
+      const { sessionSecret } = readLocalOAuthConfig();
+      const token = await issueSignedRunToken(sessionSecret);
+      return jsonResp({ ok: true, token });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/auth/me") {
+      const cfg = readLocalOAuthConfig();
+      const session = await readLocalXSession(req);
+      return jsonResp({
+        ok: true,
+        xEnabled: Boolean(cfg.clientId && cfg.clientSecret && cfg.sessionSecret),
+        xUser: session ? { username: session.xUsername } : null,
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/auth/x/start") {
+      const cfg = readLocalOAuthConfig();
+      if (!cfg.clientId || !cfg.clientSecret) {
+        return Response.redirect(`${url.origin}/?x_auth=unavailable`, 302);
+      }
+      const state = randomBase64Url(20);
+      const { verifier, challenge } = await generatePkcePair();
+      const redirectUri = `${url.origin}/api/auth/x/callback`;
+      const oauthCookie = await signCookiePayload(cfg.sessionSecret, {
+        state,
+        verifier,
+        redirectUri,
+        exp: Date.now() + 10 * 60_000,
+      });
+      const authUrl = new URL("https://x.com/i/oauth2/authorize");
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("client_id", cfg.clientId);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("scope", "users.read tweet.read");
+      authUrl.searchParams.set("state", state);
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      const headers = new Headers({ Location: authUrl.toString(), "Cache-Control": "no-store" });
+      headers.append("Set-Cookie", serializeCookie(X_OAUTH_COOKIE, oauthCookie, { maxAge: 600, secure: url.protocol === "https:", sameSite: "Lax" }));
+      return new Response(null, { status: 302, headers });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/auth/x/callback") {
+      const cfg = readLocalOAuthConfig();
+      const clearOauth = serializeCookie(X_OAUTH_COOKIE, "", { maxAge: 0, secure: url.protocol === "https:", sameSite: "Lax" });
+      const failRedirect = (reason: string) => {
+        const h = new Headers({ Location: `${url.origin}/?x_auth=${reason}`, "Cache-Control": "no-store" });
+        h.append("Set-Cookie", clearOauth);
+        return new Response(null, { status: 302, headers: h });
+      };
+      const code = url.searchParams.get("code") || "";
+      const state = url.searchParams.get("state") || "";
+      if (!code || !state) return failRedirect("cancelled");
+      const cookies = parseCookies(req.headers.get("Cookie"));
+      const oauthState = await verifyCookiePayload<{ state: string; verifier: string; redirectUri: string; exp: number }>(
+        cfg.sessionSecret,
+        cookies[X_OAUTH_COOKIE],
+      );
+      if (!oauthState || oauthState.state !== state || !oauthState.verifier) return failRedirect("state_error");
+      try {
+        const basic = btoa(`${cfg.clientId}:${cfg.clientSecret}`);
+        const tokenResp = await fetch("https://api.x.com/2/oauth2/token", {
+          method: "POST",
+          headers: { Authorization: `Basic ${basic}`, "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            code,
+            grant_type: "authorization_code",
+            redirect_uri: oauthState.redirectUri,
+            code_verifier: oauthState.verifier,
+          }),
+        });
+        if (!tokenResp.ok) return failRedirect("token_error");
+        const tokenData = (await tokenResp.json()) as { access_token?: string };
+        if (!tokenData?.access_token) return failRedirect("token_error");
+        const meResp = await fetch("https://api.x.com/2/users/me", {
+          headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        });
+        if (!meResp.ok) return failRedirect("profile_error");
+        const meData = (await meResp.json()) as { data?: { id?: string; username?: string } };
+        const xId = typeof meData?.data?.id === "string" ? meData.data.id.trim() : "";
+        const xUsername = sanitizeXUsername(meData?.data?.username);
+        if (!xId || !/^\d{1,30}$/.test(xId) || !xUsername) return failRedirect("profile_error");
+        const sessionVal = await signCookiePayload(cfg.sessionSecret, {
+          xId,
+          xUsername,
+          exp: Date.now() + X_SESSION_TTL_SEC * 1000,
+        });
+        const headers = new Headers({ Location: `${url.origin}/?x_auth=ok`, "Cache-Control": "no-store" });
+        headers.append("Set-Cookie", clearOauth);
+        headers.append("Set-Cookie", serializeCookie(X_SESSION_COOKIE, sessionVal, {
+          maxAge: X_SESSION_TTL_SEC,
+          secure: url.protocol === "https:",
+          sameSite: "Lax",
+        }));
+        return new Response(null, { status: 302, headers });
+      } catch {
+        return failRedirect("network_error");
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/auth/logout") {
+      const headers = new Headers({
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      headers.append("Set-Cookie", serializeCookie(X_SESSION_COOKIE, "", { maxAge: 0, secure: url.protocol === "https:", sameSite: "Lax" }));
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/auth/link") {
+      const xSession = await readLocalXSession(req);
+      if (!xSession) return jsonResp({ ok: false, error: "Not signed in with X." }, 401);
+      const readRes = await readBoundedText(req, MAX_BODY_BYTES);
+      if (!readRes.ok) return jsonResp({ ok: false }, readRes.status);
+      let parsed: unknown;
+      try { parsed = JSON.parse(readRes.text); } catch { return jsonResp({ ok: false }, 400); }
+      const playerId = sanitizePlayerId((parsed as Record<string, unknown>)?.playerId);
+      if (!playerId) return jsonResp({ ok: false }, 400);
+      const winnerId = deduplicateLocalX(xSession.xId, playerId, xSession.xUsername);
+      saveStore(store);
+      return jsonResp({ ok: true, xUsername: xSession.xUsername, top10: getTop10(winnerId, xSession.xId), totalPlayers: store.size });
+    }
+
     if (req.method === "GET" && (url.pathname === "/api/leaderboard" || url.pathname === "/api/status")) {
       const callerId = sanitizePlayerId(req.headers.get("X-Player-Id"));
-      const top10 = getTop10(callerId);
+      const xSession = await readLocalXSession(req);
+      const top10 = getTop10(callerId, xSession?.xId ?? "");
       const tenthMs = top10.length >= 10 ? top10[9]!.timeMs : null;
       return jsonResp({ ok: true, top10, totalPlayers: store.size, tenthMs });
     }
@@ -445,7 +599,13 @@ const server = Bun.serve({
       try {
         return jsonResp({
           ok: true,
-          entry: { rank: idx + 1, name: row.name, timeMs: row.timeMs, powersUsed: row.powersUsed },
+          entry: {
+            rank: idx + 1,
+            name: row.name,
+            xUsername: row.xUsername || null,
+            timeMs: row.timeMs,
+            powersUsed: row.powersUsed,
+          },
           replay: JSON.parse(row.replayJson!),
         });
       } catch {
@@ -474,24 +634,38 @@ const server = Bun.serve({
       const playerId = sanitizePlayerId(body.playerId);
       if (!playerId) return jsonResp({ ok: false, error: "Invalid player ID." }, 400);
 
-      const check = validatePlayerName(body.name);
-      if (!check.ok) return jsonResp({ ok: false, error: check.error || "Please choose a different name." }, 400);
+      const xSession = await readLocalXSession(req);
+      let finalName = xSession ? `@${xSession.xUsername}` : "";
+      if (!xSession) {
+        const check = validatePlayerName(body.name);
+        if (!check.ok) return jsonResp({ ok: false, error: check.error || "Please choose a different name." }, 400);
+        finalName = check.name;
+      }
 
       const now = Date.now();
       if (url.pathname === "/api/rename") {
-        const cur = store.get(playerId);
-        if (cur) {
-          cur.name = check.name;
+        let effectiveId = playerId;
+        if (xSession) {
+          effectiveId = deduplicateLocalX(xSession.xId, playerId, xSession.xUsername);
           saveStore(store);
+        } else {
+          const cur = store.get(playerId);
+          if (cur) {
+            cur.name = finalName;
+            cur.xUsername = null;
+            cur.xUserId = null;
+            saveStore(store);
+          }
         }
         const sorted = sortedEntries();
-        const idx = sorted.findIndex((r) => r.playerId === playerId);
+        const idx = sorted.findIndex((r) => r.playerId === effectiveId);
         return jsonResp({
           ok: true,
-          name: check.name,
+          name: finalName,
+          xUsername: xSession?.xUsername ?? null,
           rank: idx >= 0 ? idx + 1 : null,
-          bestMs: cur?.timeMs ?? null,
-          top10: getTop10(playerId),
+          bestMs: store.get(effectiveId)?.timeMs ?? null,
+          top10: getTop10(effectiveId, xSession?.xId ?? ""),
           totalPlayers: store.size,
         });
       }
@@ -500,53 +674,92 @@ const server = Bun.serve({
       if (!Number.isFinite(rawTime) || !Number.isInteger(rawTime) || rawTime < MIN_TIME_MS || rawTime > MAX_TIME_MS) {
         return jsonResp({ ok: false, error: "Invalid run time." }, 400);
       }
-      const rawPowers = Number(body.powersUsed);
-      const powersUsed = Number.isFinite(rawPowers) ? Math.max(0, Math.min(99999, Math.trunc(rawPowers))) : 0;
-      const replayJson = sanitizeReplay(body.replay);
 
-      const cur = store.get(playerId);
+      const { sessionSecret } = readLocalOAuthConfig();
+      const token = await verifySignedRunToken(sessionSecret, body.runToken, RUN_TOKEN_TTL_MS);
+      if (!token) return jsonResp({ ok: false, error: "Invalid or expired run session." }, 400);
+      const sanitized = parseAndSanitizeReplay(body.replay);
+      if (!sanitized || sanitized.replay.seed !== token.seed) {
+        return jsonResp({ ok: false, error: "Missing or mismatched run replay." }, 400);
+      }
+      const lastMoveTick = sanitized.replay.moves[sanitized.replay.moves.length - 1]![0];
+      const minExpectedMs = Math.max(MIN_TIME_MS, Math.round((lastMoveTick / 30) * 1000));
+      if (now - token.issuedAt < minExpectedMs - 1500) {
+        return jsonResp({ ok: false, error: "Run timing could not be verified." }, 400);
+      }
+      if (rawTime < minExpectedMs - 300) {
+        return jsonResp({ ok: false, error: "Submitted time does not match run duration." }, 400);
+      }
+      const exp = usedNonces.get(token.nonce);
+      if (exp !== undefined && exp > now) {
+        return jsonResp({ ok: false, error: "This run has already been submitted." }, 409);
+      }
+      const verified = verifyReplayWithWasm(civWasmModule, sanitized.replay);
+      if (!verified.ok) return jsonResp({ ok: false, error: verified.error }, 400);
+      if (now - token.issuedAt < verified.simTimeMs - 1500) {
+        return jsonResp({ ok: false, error: "Run timing could not be verified." }, 400);
+      }
+      if (rawTime < verified.simTimeMs - 300) {
+        return jsonResp({ ok: false, error: "Submitted time does not match simulation." }, 400);
+      }
+      consumeNonce(token.nonce, now);
+      const verifiedTimeMs = Math.max(MIN_TIME_MS, verified.simTimeMs);
+      const powersUsed = verified.verifiedPowersUsed;
+      const replayJson = sanitized.json;
+
+      const existingByX = xSession ? sortedEntries().find((r) => r.xUserId === xSession.xId) : null;
+      const effectivePlayerId = existingByX ? existingByX.playerId : playerId;
+      const cur = store.get(effectivePlayerId);
       let isNewBest = false;
       if (!cur) {
-        store.set(playerId, {
-          playerId,
+        store.set(effectivePlayerId, {
+          playerId: effectivePlayerId,
           entryId: makeEntryId(),
-          name: check.name,
-          timeMs: rawTime,
+          name: finalName,
+          xUsername: xSession?.xUsername ?? null,
+          xUserId: xSession?.xId ?? null,
+          timeMs: verifiedTimeMs,
           powersUsed,
           createdAt: now,
           updatedAt: now,
           replayJson,
         });
         isNewBest = true;
-      } else if (rawTime < cur.timeMs) {
+      } else if (verifiedTimeMs < cur.timeMs) {
         cur.entryId = cur.entryId || makeEntryId();
-        cur.name = check.name;
-        cur.timeMs = rawTime;
+        cur.name = finalName;
+        cur.xUsername = xSession?.xUsername ?? null;
+        cur.xUserId = xSession?.xId ?? null;
+        cur.timeMs = verifiedTimeMs;
         cur.powersUsed = powersUsed;
         cur.updatedAt = now;
         cur.replayJson = replayJson;
         isNewBest = true;
       } else {
-        cur.name = check.name;
+        cur.name = finalName;
+        cur.xUsername = xSession?.xUsername ?? null;
+        cur.xUserId = xSession?.xId ?? null;
       }
+      if (xSession) deduplicateLocalX(xSession.xId, effectivePlayerId, xSession.xUsername);
       pruneStoreCap(store);
       saveStore(store);
 
       const sorted = sortedEntries();
-      const myIdx = sorted.findIndex((r) => r.playerId === playerId);
-      const aheadOfRun = sorted.filter((r) => r.timeMs <= rawTime && r.playerId !== playerId).length;
+      const myIdx = sorted.findIndex((r) => r.playerId === effectivePlayerId);
+      const aheadOfRun = sorted.filter((r) => r.timeMs <= verifiedTimeMs && r.playerId !== effectivePlayerId).length;
       const runRank = (isNewBest && myIdx >= 0) ? (myIdx + 1) : (aheadOfRun + 1);
 
       return jsonResp({
         ok: true,
-        name: check.name,
-        timeMs: rawTime,
-        bestMs: store.get(playerId)?.timeMs ?? rawTime,
+        name: finalName,
+        xUsername: xSession?.xUsername ?? null,
+        timeMs: verifiedTimeMs,
+        bestMs: store.get(effectivePlayerId)?.timeMs ?? verifiedTimeMs,
         rank: myIdx >= 0 ? myIdx + 1 : aheadOfRun + 1,
         runRank,
         isTop10: runRank <= 10,
         isNewBest,
-        top10: getTop10(playerId),
+        top10: getTop10(effectivePlayerId, xSession?.xId ?? ""),
         totalPlayers: store.size,
       });
     }

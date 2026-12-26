@@ -44,7 +44,7 @@ import { createTargetReticle } from './vfx/target-reticle.js';
 import { createBattleAudio } from './audio/battle-audio.js?v=53';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=27';
-import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=52';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=54';
 
 const NUM_AGENTS = 10000;
 const POWER_RADIUS = {
@@ -116,10 +116,57 @@ async function main() {
   });
   if (!gl) return;
 
-  // 1. Load Blood WebAssembly Engine (Full 10,000 Islanders!)
-  const sim = await loadBattleWasm('./civ.wasm?v=51');
-  let currentRunSeed = 7331;
+  async function fetchRunToken() {
+    try {
+      const resp = await fetch('/api/run/start', { cache: 'no-store' });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (data?.ok && data.token && Number.isInteger(data.token.seed)) return data.token;
+    } catch {}
+    return null;
+  }
+
+  // 1. Load Blood WebAssembly Engine + Initial Signed Run Token in Parallel (0ms added latency!)
+  const [sim, initialToken] = await Promise.all([
+    loadBattleWasm('./civ.wasm?v=51'),
+    fetchRunToken(),
+  ]);
+  let currentRunToken = initialToken;
+  let prefetchedRunToken = null;
+  let prefetchInFlight = false;
+  let currentRunSeed = currentRunToken?.seed || 7331;
   sim.init(currentRunSeed);
+
+  function prefetchNextRunToken() {
+    if (prefetchInFlight) return;
+    prefetchInFlight = true;
+    fetchRunToken().then((tok) => {
+      if (!tok) return;
+      // If we are still idle without a valid server token (e.g. rapid reset), immediately adopt it
+      if (!currentRunToken && runState === 'ready' && !replayState) {
+        currentRunToken = tok;
+        currentRunSeed = tok.seed;
+        sim.init(currentRunSeed);
+        const { meta, grid, agents } = sim.views();
+        lastResetGen = meta[16];
+        lastComboSeq = 0;
+        lastPropSyncTick = 0;
+        terrain.updateTextures(grid);
+        props.syncFromGrid(grid, 0);
+        islanders.syncAgents(agents, NUM_AGENTS);
+        popSparks.reset(agents, NUM_AGENTS);
+        terrainDirty = false;
+        propsDirty = false;
+        prefetchInFlight = false;
+        prefetchNextRunToken();
+        return;
+      }
+      prefetchedRunToken = tok;
+    }).finally(() => {
+      prefetchInFlight = false;
+    });
+  }
+  prefetchNextRunToken();
 
   // 2. Build Handcrafted Procedural Low-Poly 3D Models
   const models = {
@@ -281,10 +328,40 @@ async function main() {
   function startRunIfNeeded(powerId) {
     if (powerId === 8 || replayState) return;
     if (runState === 'ready') {
+      // If the player idled >30s or the run token expired (>25m), smoothly re-anchor at tick 0
+      const nowWall = Date.now();
+      const tokenStale = !currentRunToken || (nowWall - currentRunToken.issuedAt) > 1_500_000;
+      let curTick = sim.views().meta[0] >>> 0;
+      if (tokenStale && prefetchedRunToken && (nowWall - prefetchedRunToken.issuedAt) <= 1_500_000) {
+        currentRunToken = prefetchedRunToken;
+        prefetchedRunToken = null;
+        currentRunSeed = currentRunToken.seed;
+        sim.init(currentRunSeed);
+        const v = sim.views();
+        lastResetGen = v.meta[16];
+        lastComboSeq = 0;
+        lastPropSyncTick = 0;
+        terrain.updateTextures(v.grid);
+        props.syncFromGrid(v.grid, 0);
+        islanders.syncAgents(v.agents, NUM_AGENTS);
+        popSparks.reset(v.agents, NUM_AGENTS);
+        curTick = 0;
+        prefetchNextRunToken();
+      } else if (curTick > MAX_REPLAY_IDLE_TICKS) {
+        sim.init(currentRunSeed);
+        const v = sim.views();
+        lastResetGen = v.meta[16];
+        lastComboSeq = 0;
+        lastPropSyncTick = 0;
+        terrain.updateTextures(v.grid);
+        props.syncFromGrid(v.grid, 0);
+        islanders.syncAgents(v.agents, NUM_AGENTS);
+        popSparks.reset(v.agents, NUM_AGENTS);
+        curTick = 0;
+      }
       runState = 'running';
       runStartMs = performance.now();
       runPowersUsed = 0;
-      const curTick = sim.views().meta[0] >>> 0;
       runStartTick = curTick;
       runIdleTicks = curTick;
       runReplayMoves = [];
@@ -916,7 +993,17 @@ async function main() {
     clearWorldKillPoppers();
     resetRunState();
     terrain.clearBlood();
-    currentRunSeed = ((Math.random() * 0xffff_fffe) >>> 0) + 1;
+    const now = Date.now();
+    if (prefetchedRunToken && (now - prefetchedRunToken.issuedAt) < 1_500_000) {
+      currentRunToken = prefetchedRunToken;
+      prefetchedRunToken = null;
+      currentRunSeed = currentRunToken.seed;
+      prefetchNextRunToken();
+    } else {
+      currentRunToken = null;
+      currentRunSeed = ((Math.random() * 0xffff_fffe) >>> 0) + 1;
+      prefetchNextRunToken();
+    }
     sim.init(currentRunSeed);
     const { meta, grid, agents } = sim.views();
     lastResetGen = meta[16];
@@ -1239,7 +1326,7 @@ async function main() {
         timerEl.classList.remove('is-running');
         timerEl.classList.add('is-done');
       }
-      leaderboard.handleRunComplete(runFinalMs, runPowersUsed, replayPayload).then((res) => {
+      leaderboard.handleRunComplete(runFinalMs, runPowersUsed, replayPayload, currentRunToken).then((res) => {
         if (!res?.projectedTop10) {
           celebrationFx.launchClear();
           audio.playVictory();
