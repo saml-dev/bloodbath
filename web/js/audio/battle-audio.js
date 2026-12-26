@@ -7,7 +7,7 @@ export function createBattleAudio() {
   const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
   const sources = new Set();
   const random = Math.random;
-  let enabled = true;
+  let enabled = false;
   let ctx, limiter, bus, noise, bassWave, unlockEl, iosSessionUnlocked = false, listening = false, resuming = false;
   let wind, fire, nextSnap = 0, nextBeat = 0, step = 0, rave = false;
   let living = -1, drowned = 0, burned = 0, direct = 0;
@@ -111,10 +111,9 @@ export function createBattleAudio() {
     } catch {
       // A blocked context can be retried on the next eligible gesture.
       resuming = false;
-      listen(true);
+      listen(enabled);
     }
   }
-  listen(true);
 
   function output() {
     if (!bus) {

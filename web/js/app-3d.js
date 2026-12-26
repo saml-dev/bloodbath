@@ -41,7 +41,7 @@ import { createReinforceVfx } from './vfx/reinforce-vfx.js';
 import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=52';
 import { createTargetReticle } from './vfx/target-reticle.js';
 
-import { createBattleAudio } from './audio/battle-audio.js?v=46';
+import { createBattleAudio } from './audio/battle-audio.js?v=53';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=27';
 import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=52';
@@ -977,10 +977,21 @@ async function main() {
     leaderboard.openLeaderboard();
   });
 
+  const SOUND_STORAGE_KEY = 'bloodbath_sound_v1';
+  let initialSoundOn = false;
+  try {
+    initialSoundOn = localStorage.getItem(SOUND_STORAGE_KEY) === '1';
+  } catch {}
+  audio.setEnabled(initialSoundOn);
+  if (soundBtn) soundBtn.textContent = initialSoundOn ? '🔊' : '🔇';
+
   soundBtn?.addEventListener('click', () => {
     const next = !audio.isEnabled();
     audio.setEnabled(next);
     soundBtn.textContent = next ? '🔊' : '🔇';
+    try {
+      localStorage.setItem(SOUND_STORAGE_KEY, next ? '1' : '0');
+    } catch {}
     if (next) audio.playSelectPower();
   });
 
