@@ -90,6 +90,11 @@ function makePlayerId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return 'pb_' + crypto.randomUUID().replace(/-/g, '').slice(0, 20);
   }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(10);
+    crypto.getRandomValues(bytes);
+    return 'pb_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
   return 'pb_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
 
@@ -98,7 +103,7 @@ function loadProfile() {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.playerId === 'string' && parsed.playerId.length >= 8) {
+      if (parsed && typeof parsed.playerId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(parsed.playerId)) {
         return {
           playerId: parsed.playerId,
           name: typeof parsed.name === 'string' ? parsed.name : '',
@@ -123,7 +128,8 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const BLOOD_DROP_SVG = `<svg class="pb-blood-drop" viewBox="354 297.48 316 450.54" fill="currentColor" aria-hidden="true"><path d="M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"></path></svg>`;

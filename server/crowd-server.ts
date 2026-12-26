@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
 import { validatePlayerName } from "./name-filter.ts";
@@ -11,6 +12,8 @@ const TOKEN_FILE = resolve(process.env.HOME || "", ".config/bloodbath/metrics-to
 const MIN_TIME_MS = 1200;
 const MAX_TIME_MS = 3_600_000;
 const MAX_BODY_BYTES = 2048;
+const MAX_STORED_ENTRIES = 500;
+const MAX_TRACKED_PLAYERS = 25_000;
 const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof"]);
 
 function clampInt(raw: unknown, min: number, max: number): number {
@@ -47,10 +50,15 @@ function loadLocalMetrics() {
 
 const localMetrics = loadLocalMetrics();
 
+let metricsFlushTimer: ReturnType<typeof setTimeout> | null = null;
 function saveLocalMetrics() {
-  try {
-    writeFileSync(METRICS_FILE, JSON.stringify(localMetrics, null, 2));
-  } catch {}
+  if (metricsFlushTimer) return;
+  metricsFlushTimer = setTimeout(() => {
+    metricsFlushTimer = null;
+    try {
+      writeFileSync(METRICS_FILE, JSON.stringify(localMetrics, null, 2));
+    } catch {}
+  }, 250);
 }
 
 function readLocalMetricsToken(): string {
@@ -62,10 +70,60 @@ function readLocalMetricsToken(): string {
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
-  if (!a || !b || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
+  if (!a || !b) return false;
+  const da = createHash("sha256").update(a, "utf8").digest();
+  const db = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(da, db);
+}
+
+async function readBoundedText(req: Request, maxBytes: number): Promise<{ ok: true; text: string } | { ok: false; status: number }> {
+  const contentLen = req.headers.get("Content-Length");
+  if (contentLen !== null) {
+    const parsed = Number(contentLen);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > maxBytes) {
+      return { ok: false, status: 413 };
+    }
+  }
+  const body = req.body;
+  if (!body) return { ok: false, status: 400 };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400 };
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  if (total === 0) return { ok: false, status: 400 };
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(out) };
+}
+
+function isSameOriginPost(req: Request, url: URL): boolean {
+  const fetchSite = (req.headers.get("Sec-Fetch-Site") || "").trim().toLowerCase();
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "same-site" && fetchSite !== "none") {
+    return false;
+  }
+  const origin = req.headers.get("Origin");
+  if (origin && origin !== url.origin) return false;
+  return true;
 }
 
 interface StoredEntry {
@@ -106,10 +164,40 @@ function loadStore(): Map<string, StoredEntry> {
   return map;
 }
 
+let storeFlushTimer: ReturnType<typeof setTimeout> | null = null;
 function saveStore(map: Map<string, StoredEntry>): void {
-  try {
-    writeFileSync(LB_FILE, JSON.stringify(Array.from(map.values()), null, 2));
-  } catch {}
+  if (storeFlushTimer) return;
+  storeFlushTimer = setTimeout(() => {
+    storeFlushTimer = null;
+    try {
+      writeFileSync(LB_FILE, JSON.stringify(Array.from(map.values()), null, 2));
+    } catch {}
+  }, 250);
+}
+
+function pruneStoreCap(map: Map<string, StoredEntry>): void {
+  if (map.size <= MAX_STORED_ENTRIES) return;
+  const sorted = Array.from(map.values()).sort((a, b) => (a.timeMs - b.timeMs) || (a.updatedAt - b.updatedAt));
+  for (let i = MAX_STORED_ENTRIES; i < sorted.length; i++) {
+    map.delete(sorted[i]!.playerId);
+  }
+}
+
+function pruneTrackedPlayersCap(): void {
+  const keys = Object.keys(localMetrics.players);
+  if (keys.length <= MAX_TRACKED_PLAYERS) return;
+  const excess = keys.length - MAX_TRACKED_PLAYERS;
+  keys.sort((a, b) => {
+    const pa = localMetrics.players[a];
+    const pb = localMetrics.players[b];
+    const ca = pa?.completed ?? 0;
+    const cb = pb?.completed ?? 0;
+    if (ca !== cb) return ca - cb;
+    return (pa?.lastSeenAt ?? 0) - (pb?.lastSeenAt ?? 0);
+  });
+  for (let i = 0; i < excess; i++) {
+    delete localMetrics.players[keys[i]!];
+  }
 }
 
 const store = loadStore();
@@ -143,6 +231,7 @@ function jsonResp(data: unknown, status = 200): Response {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
@@ -177,37 +266,39 @@ const server = Bun.serve({
         return new Response("Not found", { status: 404 });
       }
       const pVals = Object.values(localMetrics.players) as Array<{ completed: number }>;
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          players: {
-            unique: pVals.length,
-            finishers: pVals.filter((p) => p.completed > 0).length,
-            leaderboardEntries: store.size,
-            mobileRuns: localMetrics.devices.mobile,
-            desktopRuns: localMetrics.devices.desktop,
-          },
-          rounds: {
-            started: localMetrics.rounds.started,
-            completed: localMetrics.rounds.completed,
-            abandoned: localMetrics.rounds.abandoned,
-            completionRatePct: localMetrics.rounds.started > 0 ? Math.round((localMetrics.rounds.completed / localMetrics.rounds.started) * 1000) / 10 : 0,
-            avgCompletionMs: localMetrics.rounds.completed > 0 ? Math.round(localMetrics.rounds.durationSumMs / localMetrics.rounds.completed) : null,
-            fastestMs: localMetrics.rounds.fastestMs,
-          },
-          villagers: localMetrics.villagers,
-          powers: localMetrics.powers,
-          combos: localMetrics.combos,
-          recent: localMetrics.recent,
-          updatedAt: localMetrics.updatedAt,
-        }),
-        { status: 200, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } },
-      );
+      return jsonResp({
+        ok: true,
+        players: {
+          unique: pVals.length,
+          finishers: pVals.filter((p) => p.completed > 0).length,
+          leaderboardEntries: store.size,
+          mobileRuns: localMetrics.devices.mobile,
+          desktopRuns: localMetrics.devices.desktop,
+        },
+        rounds: {
+          started: localMetrics.rounds.started,
+          completed: localMetrics.rounds.completed,
+          abandoned: localMetrics.rounds.abandoned,
+          completionRatePct: localMetrics.rounds.started > 0 ? Math.round((localMetrics.rounds.completed / localMetrics.rounds.started) * 1000) / 10 : 0,
+          avgCompletionMs: localMetrics.rounds.completed > 0 ? Math.round(localMetrics.rounds.durationSumMs / localMetrics.rounds.completed) : null,
+          fastestMs: localMetrics.rounds.fastestMs,
+        },
+        villagers: localMetrics.villagers,
+        powers: localMetrics.powers,
+        combos: localMetrics.combos,
+        recent: localMetrics.recent,
+        updatedAt: localMetrics.updatedAt,
+      });
+    }
+
+    if (req.method === "POST" && url.pathname.startsWith("/api/") && !isSameOriginPost(req, url)) {
+      return jsonResp({ ok: false, error: "Forbidden origin." }, 403);
     }
 
     if (req.method === "POST" && url.pathname === "/api/telemetry") {
-      const rawText = await req.text();
-      if (!rawText || rawText.length > 2048) return jsonResp({ ok: false }, 400);
+      const readRes = await readBoundedText(req, MAX_BODY_BYTES);
+      if (!readRes.ok) return jsonResp({ ok: false }, readRes.status);
+      const rawText = readRes.text;
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawText);
@@ -224,6 +315,9 @@ const server = Bun.serve({
       const durationMs = clampInt(body.durationMs, 0, MAX_TIME_MS);
       if (completed && durationMs < MIN_TIME_MS) return jsonResp({ ok: false }, 400);
       const kills = completed ? 10000 : clampInt(body.kills, 0, 10000);
+      const drowned = clampInt(body.drowned, 0, kills);
+      const burned = clampInt(body.burned, 0, Math.max(0, kills - drowned));
+      const direct = clampInt(body.direct, 0, Math.max(0, kills - drowned - burned));
       const pObj = (body.powers && typeof body.powers === "object" && !Array.isArray(body.powers)) ? (body.powers as Record<string, unknown>) : {};
       const cObj = (body.combos && typeof body.combos === "object" && !Array.isArray(body.combos)) ? (body.combos as Record<string, unknown>) : {};
       const pKeys = ["party", "zap", "meteor", "freeze", "tornado", "fire"] as const;
@@ -254,19 +348,21 @@ const server = Bun.serve({
         localMetrics.rounds.abandoned += 1;
       }
       localMetrics.villagers.killed += kills;
-      localMetrics.villagers.drowned += clampInt(body.drowned, 0, 10000);
-      localMetrics.villagers.burned += clampInt(body.burned, 0, 10000);
-      localMetrics.villagers.direct += clampInt(body.direct, 0, 10000);
+      localMetrics.villagers.drowned += drowned;
+      localMetrics.villagers.burned += burned;
+      localMetrics.villagers.direct += direct;
       const device = body.device === "mobile" ? "mobile" : (body.device === "desktop" ? "desktop" : "unknown");
       if (device === "mobile") localMetrics.devices.mobile += 1;
       else if (device === "desktop") localMetrics.devices.desktop += 1;
       const prev = Object.hasOwn(localMetrics.players, pid)
         ? localMetrics.players[pid]!
-        : { rounds: 0, completed: 0, kills: 0 };
+        : { rounds: 0, completed: 0, kills: 0, lastSeenAt: 0 };
       prev.rounds += 1;
       if (completed) prev.completed += 1;
       prev.kills += kills;
+      prev.lastSeenAt = Date.now();
       localMetrics.players[pid] = prev;
+      pruneTrackedPlayersCap();
       localMetrics.recent.unshift({ at: new Date().toISOString(), playerId: pid, completed, durationMs, kills, powers: pSum, device });
       if (localMetrics.recent.length > 20) localMetrics.recent.length = 20;
       localMetrics.updatedAt = new Date().toISOString();
@@ -282,10 +378,11 @@ const server = Bun.serve({
     }
 
     if (req.method === "POST" && (url.pathname === "/api/score" || url.pathname === "/api/rename")) {
-      const rawText = await req.text();
-      if (!rawText || rawText.length > MAX_BODY_BYTES) {
-        return jsonResp({ ok: false, error: "Invalid request payload." }, 400);
+      const readRes = await readBoundedText(req, MAX_BODY_BYTES);
+      if (!readRes.ok) {
+        return jsonResp({ ok: false, error: readRes.status === 413 ? "Payload too large." : "Invalid request payload." }, readRes.status);
       }
+      const rawText = readRes.text;
       let parsed: unknown;
       try {
         parsed = JSON.parse(rawText);
@@ -343,25 +440,30 @@ const server = Bun.serve({
       } else {
         cur.name = check.name;
       }
+      pruneStoreCap(store);
       saveStore(store);
 
       const sorted = sortedEntries();
       const myIdx = sorted.findIndex((r) => r.playerId === playerId);
       const aheadOfRun = sorted.filter((r) => r.timeMs <= rawTime && r.playerId !== playerId).length;
-      const runRank = isNewBest ? (myIdx + 1) : (aheadOfRun + 1);
+      const runRank = (isNewBest && myIdx >= 0) ? (myIdx + 1) : (aheadOfRun + 1);
 
       return jsonResp({
         ok: true,
         name: check.name,
         timeMs: rawTime,
         bestMs: store.get(playerId)?.timeMs ?? rawTime,
-        rank: myIdx + 1,
+        rank: myIdx >= 0 ? myIdx + 1 : aheadOfRun + 1,
         runRank,
         isTop10: runRank <= 10,
         isNewBest,
         top10: getTop10(playerId),
         totalPlayers: store.size,
       });
+    }
+
+    if (url.pathname.startsWith("/api/")) {
+      return jsonResp({ ok: false, error: "Not found." }, 404);
     }
 
     const filePath = resolveStaticPath(url.pathname);
@@ -371,6 +473,7 @@ const server = Bun.serve({
       headers: {
         "Content-Type": mime,
         "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   },

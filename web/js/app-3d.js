@@ -44,7 +44,7 @@ import { createTargetReticle } from './vfx/target-reticle.js';
 import { createBattleAudio } from './audio/battle-audio.js?v=46';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=27';
-import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=47';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=48';
 
 const NUM_AGENTS = 10000;
 const POWER_RADIUS = {

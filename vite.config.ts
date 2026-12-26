@@ -37,10 +37,16 @@ function copyWebAssets() {
         cpSync(resolve(webDir, rel), resolve(assetsDir, rel), { recursive: true });
       }
 
-      // Clean edge caching headers (static assets are served free without invoking the Worker)
+      // Clean edge caching & security headers (static assets are served free without invoking the Worker)
       writeFileSync(
         resolve(assetsDir, "_headers"),
         [
+          "/*",
+          "  X-Content-Type-Options: nosniff",
+          "  X-Frame-Options: DENY",
+          "  Referrer-Policy: strict-origin-when-cross-origin",
+          "  Permissions-Policy: camera=(), microphone=(), geolocation=()",
+          "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; media-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
           "/index.html",
           "  Cache-Control: no-cache",
           "/",

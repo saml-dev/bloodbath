@@ -1,11 +1,10 @@
 /**
- * Pocket Island 3D — Ultra-Cheap Cloudflare Worker + SQLite Durable Object Speedrun Leaderboard.
+ * Bloodbath — Cloudflare Worker + SQLite Durable Object Speedrun Leaderboard & Private Metrics.
  *
  * Pure local 10,000 -> 0 speedrun sandbox (zero live WebSockets):
  *   - All static assets (index.html, civ.wasm, js/*, styles/*) are served FREE from Cloudflare
  *     Workers Static Assets without invoking this Worker.
- *   - Only /api/leaderboard, /api/score, and /api/rename invoke the Worker and the singleton
- *     SQLite Durable Object ("leaderboard-v1").
+ *   - Only /api/* invokes this Worker and the singleton SQLite Durable Object ("leaderboard-v4").
  */
 import { DurableObject } from "cloudflare:workers";
 import { validatePlayerName } from "./name-filter.ts";
@@ -16,23 +15,42 @@ interface Env {
   METRICS_TOKEN?: string;
 }
 
+interface RawTop10Row {
+  playerId: string;
+  name: string;
+  timeMs: number;
+  powersUsed: number;
+  updatedAt: number;
+}
+
 interface LeaderboardRow {
   rank: number;
   name: string;
   timeMs: number;
   powersUsed: number;
   updatedAt: number;
-  isMe?: boolean;
+  isMe: boolean;
 }
 
-const LEADERBOARD_SINGLETON = "leaderboard-v3";
+interface LeaderboardCache {
+  rawTop10: RawTop10Row[];
+  totalPlayers: number;
+  tenthMs: number | null;
+}
+
+const LEADERBOARD_SINGLETON = "leaderboard-v4";
 const MIN_TIME_MS = 1200; // 1.2s anti-cheat floor for 10,000 -> 0
 const MAX_TIME_MS = 3_600_000; // 1 hour ceiling
 const MAX_BODY_BYTES = 2048;
 const MAX_LEADERBOARD_ROWS = 500;
 const MAX_METRICS_PLAYERS = 25000;
+const PRUNE_EVERY_N_WRITES = 200;
+
 const WRITE_RATE_WINDOW_MS = 60_000;
 const WRITE_RATE_MAX = 20;
+const NEW_PLAYER_WINDOW_MS = 3_600_000;
+const NEW_PLAYER_MAX_PER_SUBNET = 5;
+const MAX_RATE_BUCKETS = 4096;
 
 const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof"]);
 
@@ -40,6 +58,7 @@ function jsonHeaders(extra: Record<string, string> = {}): Headers {
   return new Headers({
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
     ...extra,
   });
 }
@@ -65,36 +84,154 @@ function clampInt(raw: unknown, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.trunc(n)));
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
-  if (!a || !b || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+/**
+ * Normalize client IP so IPv6 addresses are grouped by /64 subnet (first 4 hextets),
+ * preventing trivial /128 address rotation from bypassing rate limits or growing maps.
+ */
+function normalizeClientSubnet(rawIp: string | null): string {
+  const ip = (rawIp || "").trim();
+  if (!ip) return "unknown";
+  const lower = ip.toLowerCase();
+  if (lower.startsWith("::ffff:") && lower.slice(7).includes(".")) {
+    return lower.slice(7, 52);
   }
-  return diff === 0;
+  if (!ip.includes(":")) return ip.slice(0, 45);
+  // Expand compressed IPv6 "::" into full 8 hextets and take the /64 prefix (first 4)
+  const parts = ip.split("::");
+  const left = parts[0] ? parts[0].split(":").filter(Boolean) : [];
+  const right = parts.length > 1 && parts[1] ? parts[1].split(":").filter(Boolean) : [];
+  const missing = Math.max(0, 8 - left.length - right.length);
+  const full = [...left, ...Array<string>(missing).fill("0"), ...right].slice(0, 8);
+  return full
+    .slice(0, 4)
+    .map((h) => h.padStart(4, "0").toLowerCase())
+    .join(":") + "::/64";
 }
 
-function isAuthorizedMetricsRequest(request: Request, env: Env): boolean {
-  const expected = env.METRICS_TOKEN;
-  if (!expected || expected.length < 16) return false;
+function checkBucketMap(
+  map: Map<string, { count: number; resetAt: number }>,
+  key: string,
+  limit: number,
+  windowMs: number,
+): boolean {
+  const now = Date.now();
+  const cur = map.get(key);
+  if (cur && cur.resetAt > now) {
+    if (cur.count >= limit) return false;
+    cur.count += 1;
+    return true;
+  }
+  if (cur) map.delete(key);
+  if (map.size >= MAX_RATE_BUCKETS) {
+    // Prune expired buckets first; if still full, evict oldest insertion (O(1) bounded memory)
+    for (const [k, v] of map) {
+      if (v.resetAt <= now) map.delete(k);
+      if (map.size < MAX_RATE_BUCKETS) break;
+    }
+    if (map.size >= MAX_RATE_BUCKETS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+  }
+  map.set(key, { count: 1, resetAt: now + windowMs });
+  return true;
+}
+
+async function sha256Bytes(value: string): Promise<Uint8Array> {
+  const data = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return new Uint8Array(digest);
+}
+
+/**
+ * Constant-time token verification using SHA-256 + timingSafeEqual (no length leakage).
+ */
+async function isAuthorizedMetricsRequest(request: Request, env: Env): Promise<boolean> {
+  const expected = env.METRICS_TOKEN?.trim() || "";
+  if (expected.length < 16) return false;
   const auth = request.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return false;
   const provided = auth.slice(7).trim();
-  return constantTimeEqual(provided, expected);
+  if (!provided) return false;
+  const [a, b] = await Promise.all([sha256Bytes(provided), sha256Bytes(expected)]);
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (x: BufferSource, y: BufferSource) => boolean;
+  };
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(a, b);
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
 }
 
-function privateJsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-    },
-  });
+/**
+ * Enforce same-origin on state-mutating POST /api/* endpoints to block cross-site no-cors spam.
+ */
+function isSameOriginPost(request: Request, url: URL): boolean {
+  const fetchSite = (request.headers.get("Sec-Fetch-Site") || "").toLowerCase();
+  if (fetchSite === "cross-site") return false;
+  const origin = request.headers.get("Origin");
+  if (origin && origin !== url.origin) return false;
+  return true;
+}
+
+/**
+ * Stream-read request body with a strict byte ceiling so large chunked POSTs
+ * abort immediately with HTTP 413 before entering the singleton Durable Object.
+ */
+async function readBoundedText(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
+  const clHeader = request.headers.get("Content-Length");
+  if (clHeader !== null) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return { ok: false, status: 413, error: "Payload too large." };
+    }
+  }
+  if (!request.body) {
+    return { ok: false, status: 400, error: "Empty request body." };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {}
+        return { ok: false, status: 413, error: "Payload too large." };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400, error: "Could not read request body." };
+  }
+  if (total === 0) {
+    return { ok: false, status: 400, error: "Empty request body." };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
 }
 
 export class PocketIslandRoom extends DurableObject<Env> {
   private schemaReady = false;
+  private lbCache: LeaderboardCache | null = null;
+  private telemetryWrites = 0;
+  private readonly writeBuckets = new Map<string, { count: number; resetAt: number }>();
+  private readonly newPlayerBuckets = new Map<string, { count: number; resetAt: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -156,6 +293,8 @@ export class PocketIslandRoom extends DurableObject<Env> {
         best_ms INTEGER,
         device TEXT NOT NULL DEFAULT 'unknown'
       );
+      CREATE INDEX IF NOT EXISTS idx_metrics_players_evict
+        ON metrics_players (rounds_completed ASC, last_seen_at ASC);
 
       CREATE TABLE IF NOT EXISTS metrics_daily (
         day TEXT PRIMARY KEY,
@@ -179,6 +318,75 @@ export class PocketIslandRoom extends DurableObject<Env> {
     this.schemaReady = true;
   }
 
+  private getLeaderboardCache(): LeaderboardCache {
+    if (this.lbCache) return this.lbCache;
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec<{
+        player_id: string;
+        name: string;
+        time_ms: number;
+        powers_used: number;
+        updated_at: number;
+      }>(
+        `SELECT player_id, name, time_ms, powers_used, updated_at
+         FROM leaderboard
+         ORDER BY time_ms ASC, updated_at ASC
+         LIMIT 10`,
+      )
+      .toArray();
+    const rawTop10: RawTop10Row[] = rows.map((r) => ({
+      playerId: r.player_id,
+      name: r.name,
+      timeMs: Number(r.time_ms),
+      powersUsed: Number(r.powers_used),
+      updatedAt: Number(r.updated_at),
+    }));
+    const countRow = this.ctx.storage.sql
+      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
+      .one();
+    const totalPlayers = Number(countRow?.cnt ?? 0);
+    const tenthMs = rawTop10.length >= 10 ? rawTop10[9]!.timeMs : null;
+    this.lbCache = { rawTop10, totalPlayers, tenthMs };
+    return this.lbCache;
+  }
+
+  private formatPublicTop10(callerPlayerId = ""): {
+    top10: LeaderboardRow[];
+    totalPlayers: number;
+    tenthMs: number | null;
+  } {
+    const cache = this.getLeaderboardCache();
+    return {
+      top10: cache.rawTop10.map((r, idx) => ({
+        rank: idx + 1,
+        name: r.name,
+        timeMs: r.timeMs,
+        powersUsed: r.powersUsed,
+        updatedAt: r.updatedAt,
+        isMe: Boolean(callerPlayerId && r.playerId === callerPlayerId),
+      })),
+      totalPlayers: cache.totalPlayers,
+      tenthMs: cache.tenthMs,
+    };
+  }
+
+  private pruneLeaderboardTail(): void {
+    const row = this.ctx.storage.sql
+      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
+      .one();
+    const excess = Number(row?.cnt ?? 0) - MAX_LEADERBOARD_ROWS;
+    if (excess <= 0) return;
+    this.ctx.storage.sql.exec(
+      `DELETE FROM leaderboard WHERE player_id IN (
+         SELECT player_id FROM leaderboard
+         ORDER BY time_ms DESC, updated_at DESC
+         LIMIT ?
+       )`,
+      excess,
+    );
+  }
+
   private recordTelemetry(body: Record<string, unknown>): boolean {
     this.ensureSchema();
     const playerId = sanitizePlayerId(body.playerId);
@@ -190,9 +398,16 @@ export class PocketIslandRoom extends DurableObject<Env> {
     if (completed && durationMs < MIN_TIME_MS) return false;
 
     const kills = completed ? 10000 : clampInt(body.kills, 0, 10000);
-    const drowned = clampInt(body.drowned, 0, 10000);
-    const burned = clampInt(body.burned, 0, 10000);
-    const direct = clampInt(body.direct, 0, 10000);
+    const rawDrowned = clampInt(body.drowned, 0, kills);
+    const rawBurned = clampInt(body.burned, 0, kills);
+    const rawDirect = clampInt(body.direct, 0, kills);
+    // Guarantee cause breakdown never exceeds total kills
+    let drowned = rawDrowned;
+    let burned = Math.min(rawBurned, Math.max(0, kills - drowned));
+    let direct = Math.min(rawDirect, Math.max(0, kills - drowned - burned));
+    if (drowned < 0) drowned = 0;
+    if (burned < 0) burned = 0;
+    if (direct < 0) direct = 0;
 
     const pObj = (body.powers && typeof body.powers === "object" && !Array.isArray(body.powers))
       ? (body.powers as Record<string, unknown>)
@@ -222,6 +437,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
     const desktopInc = device === "desktop" ? 1 : 0;
     const validCompletedDuration = completed ? durationMs : 0;
     const day = new Date(now).toISOString().slice(0, 10);
+    const shouldPrunePlayers = (++this.telemetryWrites % PRUNE_EVERY_N_WRITES) === 0;
 
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
@@ -340,12 +556,24 @@ export class PocketIslandRoom extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         `DELETE FROM metrics_recent WHERE id NOT IN (SELECT id FROM metrics_recent ORDER BY id DESC LIMIT 25)`,
       );
-      this.ctx.storage.sql.exec(
-        `DELETE FROM metrics_players WHERE player_id NOT IN (
-           SELECT player_id FROM metrics_players ORDER BY rounds_completed DESC, last_seen_at DESC LIMIT ?
-         )`,
-        MAX_METRICS_PLAYERS,
-      );
+
+      // Indexed tail eviction only periodically to avoid scanning metrics_players on every POST
+      if (shouldPrunePlayers) {
+        const cntRow = this.ctx.storage.sql
+          .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM metrics_players`)
+          .one();
+        const excess = Number(cntRow?.cnt ?? 0) - MAX_METRICS_PLAYERS;
+        if (excess > 0) {
+          this.ctx.storage.sql.exec(
+            `DELETE FROM metrics_players WHERE player_id IN (
+               SELECT player_id FROM metrics_players
+               ORDER BY rounds_completed ASC, last_seen_at ASC
+               LIMIT ?
+             )`,
+            excess,
+          );
+        }
+      }
     });
     return true;
   }
@@ -392,13 +620,14 @@ export class PocketIslandRoom extends DurableObject<Env> {
     const cShatter = Number(t?.c_shatter ?? 0);
     const cRave = Number(t?.c_rave ?? 0);
     const cSteam = Number(t?.c_steam ?? 0);
+    const lb = this.getLeaderboardCache();
 
     return {
       ok: true,
       players: {
         unique: uniquePlayers,
         finishers: uniqueFinishers,
-        leaderboardEntries: this.queryTotalPlayers(),
+        leaderboardEntries: lb.totalPlayers,
         mobileRuns: Number(t?.mobile_runs ?? 0),
         desktopRuns: Number(t?.desktop_runs ?? 0),
       },
@@ -455,49 +684,6 @@ export class PocketIslandRoom extends DurableObject<Env> {
     };
   }
 
-  private queryTop10(callerPlayerId = ""): LeaderboardRow[] {
-    this.ensureSchema();
-    const rows = this.ctx.storage.sql
-      .exec<{
-        player_id: string;
-        name: string;
-        time_ms: number;
-        powers_used: number;
-        updated_at: number;
-      }>(
-        `SELECT player_id, name, time_ms, powers_used, updated_at
-         FROM leaderboard
-         ORDER BY time_ms ASC, updated_at ASC
-         LIMIT 10`,
-      )
-      .toArray();
-    return rows.map((r, idx) => ({
-      rank: idx + 1,
-      name: r.name,
-      timeMs: Number(r.time_ms),
-      powersUsed: Number(r.powers_used),
-      updatedAt: Number(r.updated_at),
-      isMe: Boolean(callerPlayerId && r.player_id === callerPlayerId),
-    }));
-  }
-
-  private pruneBoundedTables(): void {
-    this.ctx.storage.sql.exec(
-      `DELETE FROM leaderboard WHERE player_id NOT IN (
-         SELECT player_id FROM leaderboard ORDER BY time_ms ASC, updated_at ASC LIMIT ?
-       )`,
-      MAX_LEADERBOARD_ROWS,
-    );
-  }
-
-  private queryTotalPlayers(): number {
-    this.ensureSchema();
-    const row = this.ctx.storage.sql
-      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
-      .one();
-    return Number(row?.cnt ?? 0);
-  }
-
   private queryRankForPlayer(playerId: string): { rank: number; timeMs: number } | null {
     this.ensureSchema();
     const existing = this.ctx.storage.sql
@@ -533,17 +719,33 @@ export class PocketIslandRoom extends DurableObject<Env> {
     this.ensureSchema();
 
     if (request.method === "GET" && url.pathname === "/api/metrics") {
-      return privateJsonResponse(this.queryMetrics());
+      // Defense-in-depth auth re-check inside the DO itself
+      if (!(await isAuthorizedMetricsRequest(request, this.env))) {
+        return new Response("Not found", { status: 404 });
+      }
+      return jsonResponse(this.queryMetrics());
     }
 
+    if (request.method === "GET" && (url.pathname === "/api/leaderboard" || url.pathname === "/api/status")) {
+      const callerId = sanitizePlayerId(request.headers.get("X-Player-Id"));
+      const { top10, totalPlayers, tenthMs } = this.formatPublicTop10(callerId);
+      return jsonResponse({ ok: true, top10, totalPlayers, tenthMs });
+    }
+
+    // Global DO-side write rate limiting keyed by normalized client subnet
+    const subnet = normalizeClientSubnet(
+      request.headers.get("X-Client-Subnet") || request.headers.get("CF-Connecting-IP"),
+    );
+
     if (request.method === "POST" && url.pathname === "/api/telemetry") {
-      const text = await request.text();
-      if (!text || text.length > MAX_BODY_BYTES) {
-        return jsonResponse({ ok: false }, 400);
+      if (!checkBucketMap(this.writeBuckets, subnet, WRITE_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
+        return jsonResponse({ ok: false, error: "Too many requests." }, 429);
       }
+      const read = await readBoundedText(request, MAX_BODY_BYTES);
+      if (!read.ok) return jsonResponse({ ok: false, error: read.error }, read.status);
       let parsed: unknown;
       try {
-        parsed = JSON.parse(text);
+        parsed = JSON.parse(read.text);
       } catch {
         return jsonResponse({ ok: false }, 400);
       }
@@ -554,27 +756,15 @@ export class PocketIslandRoom extends DurableObject<Env> {
       return jsonResponse({ ok: recorded }, recorded ? 200 : 400);
     }
 
-    if (request.method === "GET" && (url.pathname === "/api/leaderboard" || url.pathname === "/api/status")) {
-      const callerId = sanitizePlayerId(request.headers.get("X-Player-Id"));
-      const top10 = this.queryTop10(callerId);
-      const totalPlayers = this.queryTotalPlayers();
-      const tenthMs = top10.length >= 10 ? top10[9]!.timeMs : null;
-      return jsonResponse({
-        ok: true,
-        top10,
-        totalPlayers,
-        tenthMs,
-      });
-    }
-
     if (request.method === "POST" && (url.pathname === "/api/score" || url.pathname === "/api/rename")) {
-      const text = await request.text();
-      if (!text || text.length > MAX_BODY_BYTES) {
-        return jsonResponse({ ok: false, error: "Invalid request payload." }, 400);
+      if (!checkBucketMap(this.writeBuckets, subnet, WRITE_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
+        return jsonResponse({ ok: false, error: "Too many requests." }, 429);
       }
+      const read = await readBoundedText(request, MAX_BODY_BYTES);
+      if (!read.ok) return jsonResponse({ ok: false, error: read.error }, read.status);
       let parsed: unknown;
       try {
-        parsed = JSON.parse(text);
+        parsed = JSON.parse(read.text);
       } catch {
         return jsonResponse({ ok: false, error: "Invalid JSON." }, 400);
       }
@@ -601,7 +791,8 @@ export class PocketIslandRoom extends DurableObject<Env> {
           nameCheck.name,
           playerId,
         );
-        const top10 = this.queryTop10(playerId);
+        this.lbCache = null;
+        const { top10, totalPlayers } = this.formatPublicTop10(playerId);
         const my = this.queryRankForPlayer(playerId);
         return jsonResponse({
           ok: true,
@@ -609,7 +800,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
           rank: my?.rank ?? null,
           bestMs: my?.timeMs ?? null,
           top10,
-          totalPlayers: this.queryTotalPlayers(),
+          totalPlayers,
         });
       }
 
@@ -626,6 +817,10 @@ export class PocketIslandRoom extends DurableObject<Env> {
 
       let isNewBest = false;
       if (existing.length === 0) {
+        // Strict per-subnet Sybil throttle on brand-new leaderboard player IDs
+        if (!checkBucketMap(this.newPlayerBuckets, subnet, NEW_PLAYER_MAX_PER_SUBNET, NEW_PLAYER_WINDOW_MS)) {
+          return jsonResponse({ ok: false, error: "Too many new players from this network. Try again later." }, 429);
+        }
         this.ctx.storage.sql.exec(
           `INSERT INTO leaderboard (player_id, name, time_ms, powers_used, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)`,
@@ -658,12 +853,12 @@ export class PocketIslandRoom extends DurableObject<Env> {
       }
 
       if (isNewBest) {
-        this.pruneBoundedTables();
+        this.pruneLeaderboardTail();
       }
+      this.lbCache = null;
       const my = this.queryRankForPlayer(playerId);
       const runRank = isNewBest ? (my?.rank ?? this.queryRankForTime(rawTime)) : this.queryRankForTime(rawTime);
-      const top10 = this.queryTop10(playerId);
-      const totalPlayers = this.queryTotalPlayers();
+      const { top10, totalPlayers } = this.formatPublicTop10(playerId);
       return jsonResponse({
         ok: true,
         name: nameCheck.name,
@@ -682,32 +877,14 @@ export class PocketIslandRoom extends DurableObject<Env> {
   }
 }
 
-const ipWriteBuckets = new Map<string, { count: number; resetAt: number }>();
-
-function checkWriteRateLimit(request: Request): boolean {
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  const now = Date.now();
-  if (ipWriteBuckets.size > 2000) {
-    for (const [k, v] of ipWriteBuckets) {
-      if (v.resetAt <= now) ipWriteBuckets.delete(k);
-    }
-  }
-  const cur = ipWriteBuckets.get(ip);
-  if (!cur || cur.resetAt <= now) {
-    ipWriteBuckets.set(ip, { count: 1, resetAt: now + WRITE_RATE_WINDOW_MS });
-    return true;
-  }
-  if (cur.count >= WRITE_RATE_MAX) return false;
-  cur.count += 1;
-  return true;
-}
+const edgeWriteBuckets = new Map<string, { count: number; resetAt: number }>();
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === "/api/metrics") {
-      if (!isAuthorizedMetricsRequest(request, env)) {
+      if (request.method !== "GET" || !(await isAuthorizedMetricsRequest(request, env))) {
         return new Response("Not found", { status: 404 });
       }
       const id = env.ISLAND_ROOM.idFromName(LEADERBOARD_SINGLETON);
@@ -715,19 +892,58 @@ export default {
       return stub.fetch(request);
     }
 
-    if (
-      url.pathname === "/api/leaderboard" ||
-      url.pathname === "/api/score" ||
-      url.pathname === "/api/rename" ||
-      url.pathname === "/api/status" ||
-      url.pathname === "/api/telemetry"
-    ) {
-      if (request.method === "POST" && !checkWriteRateLimit(request)) {
-        return jsonResponse({ ok: false, error: "Too many requests." }, 429);
+    if (url.pathname === "/api/leaderboard" || url.pathname === "/api/status") {
+      if (request.method !== "GET") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
       }
+      const subnet = normalizeClientSubnet(request.headers.get("CF-Connecting-IP"));
+      const fwdHeaders = new Headers();
+      const xpid = request.headers.get("X-Player-Id");
+      if (xpid) fwdHeaders.set("X-Player-Id", xpid);
+      fwdHeaders.set("X-Client-Subnet", subnet);
       const id = env.ISLAND_ROOM.idFromName(LEADERBOARD_SINGLETON);
       const stub = env.ISLAND_ROOM.get(id);
-      return stub.fetch(request);
+      return stub.fetch(new Request(request.url, {
+        method: "GET",
+        headers: fwdHeaders,
+      }));
+    }
+
+    if (
+      url.pathname === "/api/score" ||
+      url.pathname === "/api/rename" ||
+      url.pathname === "/api/telemetry"
+    ) {
+      if (request.method !== "POST") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+      }
+      const subnet = normalizeClientSubnet(request.headers.get("CF-Connecting-IP"));
+      if (!isSameOriginPost(request, url)) {
+        return jsonResponse({ ok: false, error: "Forbidden." }, 403);
+      }
+      if (!checkBucketMap(edgeWriteBuckets, subnet, WRITE_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
+        return jsonResponse({ ok: false, error: "Too many requests." }, 429);
+      }
+      // Stream-bound POST body at edge BEFORE forwarding into singleton DO
+      const read = await readBoundedText(request, MAX_BODY_BYTES);
+      if (!read.ok) {
+        return jsonResponse({ ok: false, error: read.error }, read.status);
+      }
+      const fwdHeaders = new Headers({
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Client-Subnet": subnet,
+      });
+      const id = env.ISLAND_ROOM.idFromName(LEADERBOARD_SINGLETON);
+      const stub = env.ISLAND_ROOM.get(id);
+      return stub.fetch(new Request(request.url, {
+        method: "POST",
+        headers: fwdHeaders,
+        body: read.text,
+      }));
+    }
+
+    if (url.pathname.startsWith("/api/")) {
+      return jsonResponse({ ok: false, error: "Not found" }, 404);
     }
 
     if (env.ASSETS) {
