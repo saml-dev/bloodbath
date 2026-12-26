@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>BLOODBATH</title>
+  <meta name="description" content="Wipe out the island as fast as you can. Climb the global leaderboard. Written in Blood." />
+  <meta name="theme-color" content="#090909" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="BLOODBATH" />
+  <meta property="og:url" content="https://bloodbath.saml.dev/" />
+  <meta property="og:title" content="BLOODBATH" />
+  <meta property="og:description" content="Wipe out the island as fast as you can. Climb the global leaderboard. Written in Blood." />
+  <meta property="og:image" content="https://bloodbath.saml.dev/og-card.png?v=3" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="BLOODBATH — wipe out the island as fast as you can. Climb the global leaderboard. Written in Blood." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:site" content="@saml_dev" />
+  <meta name="twitter:creator" content="@saml_dev" />
+  <meta name="twitter:title" content="BLOODBATH" />
+  <meta name="twitter:description" content="Wipe out the island as fast as you can. Climb the global leaderboard. Written in Blood." />
+  <meta name="twitter:image" content="https://bloodbath.saml.dev/og-card.png?v=3" />
+  <meta name="twitter:image:alt" content="BLOODBATH — wipe out the island as fast as you can. Climb the global leaderboard. Written in Blood." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=1" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png?v=1" />
+  <link rel="shortcut icon" href="/favicon.ico?v=1" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles/game.css?v=39" />
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+    <defs>
+      <filter id="bs-ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="n" />
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="2.0" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+      <filter id="bs-ink-sm" x="-6%" y="-10%" width="112%" height="120%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.03 0.045" numOctaves="2" seed="7" result="n" />
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="1.4" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+    </defs>
+  </svg>
+  <div id="stage">
+    <canvas id="gl-canvas"></canvas>
+    <div id="world-kill-layer" aria-live="polite"></div>
+  </div>
+  <canvas id="fx-canvas"></canvas>
+
+  <!-- Blood-Styled Top HUD Bar -->
+  <div class="top-bar">
+    <div class="score-pill pg-pill">
+      <div class="score-row">
+        <div class="pg-stats">
+          <span class="pg-stat pg-pop" title="Living islanders remaining">
+            <svg class="pg-blood-drop" viewBox="354 297.48 316 450.54" fill="currentColor" aria-hidden="true"><path d="M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"></path></svg>
+            <strong id="pg-alive">10,000</strong>
+          </span>
+          <span class="pg-timer" id="pg-timer" title="Speedrun timer">0.00s</span>
+        </div>
+        <div class="meta-chips">
+          <button class="chip-btn chip-trophy" id="btn-leaderboard" title="Top 10 Fastest Runs">🏆</button>
+          <button class="chip-btn" id="btn-reset-island" title="New run">↻</button>
+          <button class="chip-btn" id="btn-sound" title="Toggle sound">🔊</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subtle Blood Wasm Flex Pill (Desktop) -->
+  <div class="tech-badge">
+    <strong>BLOODBATH</strong>
+    <span id="tech-stats">10,000 · 0.60ms · 120fps · 13KB</span>
+  </div>
+
+  <!-- Tactile Vector-Icon Bottom Power Dock -->
+  <div id="power-dock-host"></div>
+
+  <script type="module" src="./js/app-3d.js?v=47"></script>
+</body>
+</html>

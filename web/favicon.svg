@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e1b4b"/>
+      <stop offset="55%" stop-color="#2b0f1e"/>
+      <stop offset="100%" stop-color="#0f0714"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="56%" cy="44%" r="55%">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.65"/>
+      <stop offset="55%" stop-color="#dc2626" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#dc2626" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tail" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="40%" stop-color="#fb923c"/>
+      <stop offset="78%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#991b1b"/>
+    </linearGradient>
+    <radialGradient id="rock" cx="38%" cy="34%" r="65%">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="55%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </radialGradient>
+    <linearGradient id="drop" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#ff6b6b"/>
+      <stop offset="45%" stop-color="#dc2626"/>
+      <stop offset="100%" stop-color="#7f1d1d"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Glossy dark volcanic badge -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#f97316" stroke-width="2.5"/>
+  <rect x="4" y="4" width="56" height="56" rx="13" fill="url(#glow)"/>
+  <path d="M16 5h32c6 0 11 5 11 11v6C44 26 20 26 5 22v-6C5 10 10 5 16 5z" fill="#ffffff" opacity="0.09"/>
+
+  <!-- Blazing diagonal meteor flame tail -->
+  <path d="M55 9C44 12.2 34.5 16.5 25.5 24c-4.5 3.7-7.4 8.6-8.3 14.5l11.5 11.5c5.9-.9 10.8-3.8 14.5-8.3C50.7 32.7 53.6 22 55 9z"
+        fill="url(#tail)" stroke="#0f172a" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M49.5 14.5c-7 2.5-13.2 6.2-18.2 11.2l7.5 7.5c5-5 8.2-11.2 10.7-18.7z"
+        fill="#fef08a" opacity="0.88"/>
+
+  <!-- Molten volcanic meteor core -->
+  <circle cx="24.5" cy="40.5" r="14.2" fill="url(#rock)" stroke="#0f172a" stroke-width="3.2"/>
+  <path d="M16.5 36.5c2.2 1.6 4.2 1.2 5.6-.4" fill="none" stroke="#94a3b8" stroke-width="2.4" stroke-linecap="round" opacity="0.6"/>
+  <circle cx="19.5" cy="37.2" r="3.1" fill="#1e293b"/>
+  <circle cx="29.2" cy="45.2" r="2.8" fill="#f97316"/>
+  <circle cx="30.8" cy="36.2" r="2" fill="#fde047"/>
+  <path d="M16.2 46c2 3.4 5.4 5.5 9.4 5.5" fill="none" stroke="#fb923c" stroke-width="2.6" stroke-linecap="round"/>
+
+  <!-- Vivid crimson drop accent in top-left corner -->
+  <path d="M14.5 11.5c0 0 6 7.4 6 11.2a6 6 0 1 1-12 0c0-3.8 6-11.2 6-11.2z"
+        fill="url(#drop)" stroke="#0f172a" stroke-width="2.2" stroke-linejoin="round"/>
+  <circle cx="12.5" cy="21.5" r="1.5" fill="#fecaca" opacity="0.85"/>
+</svg>

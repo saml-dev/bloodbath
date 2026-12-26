@@ -1,0 +1,1057 @@
+/**
+ * BLOODBATH — 10,000 → 0 3D Island Speedrun Sandbox in Blood WebAssembly
+ * Zero live multiplayer environments — pure instant local 120 FPS simulation with
+ * elemental combos (Firenado, Thunder Tornado, Blizzardnado, Volcano Eruption, Ice Shatter,
+ * Electric Tiki Rave), a hidden Top-10 global speedrun leaderboard, and MASSIVE Top-10 celebrations!
+ */
+import { loadBattleWasm } from './wasm-battle-bridge.js';
+import {
+  WORLD_SCALE,
+  HEIGHT_SCALE,
+  SEA_LEVEL,
+  sampleTerrainHeight,
+  raycastIsland,
+  projectPoint,
+} from './engine/math3d.js';
+
+import { buildIslanderGeometry } from './models/islander-model.js';
+import { buildTikiTotemGeometry } from './models/tiki-totem-model.js';
+import { buildCottageGeometry } from './models/cottage-model.js';
+import { buildPineTreeGeometry } from './models/pine-tree-model.js';
+import { buildOakTreeGeometry } from './models/oak-tree-model.js';
+import { buildRockGeometry } from './models/rock-cliff-model.js';
+import { buildSailboatGeometry } from './models/dock-boat-model.js';
+import { buildCloudGeometry } from './models/cloud-model.js';
+import { buildMeteorGeometry } from './models/meteor-model.js';
+import { buildIceCrystalGeometry } from './models/ice-crystal-model.js';
+import { buildBannerGeometry } from './models/banner-flag-model.js';
+
+import { createTerrain3D } from './engine/terrain-3d.js?v=44';
+import { createWaterSky3D } from './engine/water-sky-3d.js';
+import { createWarriors3D } from './engine/warriors-3d.js?v=27';
+import { createProps3D } from './engine/props-3d.js';
+import { createCamera3D } from './engine/camera-3d.js?v=21';
+
+import { createMeteorVfx } from './vfx/meteor-vfx.js';
+import { createVortexVfx } from './vfx/vortex-vfx.js?v=26';
+import { createLightningVfx } from './vfx/lightning-vfx.js?v=30';
+import { createFreezeVfx } from './vfx/freeze-vfx.js';
+import { createFirestormVfx } from './vfx/firestorm-vfx.js';
+import { createReinforceVfx } from './vfx/reinforce-vfx.js';
+import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=40';
+import { createTargetReticle } from './vfx/target-reticle.js';
+
+import { createBattleAudio } from './audio/battle-audio.js?v=46';
+import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
+import { createCelebrationFx } from './ui/celebration-fx.js?v=27';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=47';
+
+const NUM_AGENTS = 10000;
+const POWER_RADIUS = {
+  1: 4.5,  // Spawn islanders
+  2: 6.5,  // Lightning zap
+  3: 6.2,  // Meteor blast
+  4: 8.5,  // Blizzard freeze
+  5: 7.5,  // Tornado funnel
+  6: 7.0,  // Wildfire
+  7: 7.5,  // Tiki Party magnet
+};
+
+const POWER_COLORS_RGB = {
+  1: [0.16, 0.86, 0.56],
+  2: [1.0, 0.85, 0.25],
+  3: [1.0, 0.45, 0.14],
+  4: [0.35, 0.85, 1.0],
+  5: [0.68, 0.56, 1.0],
+  6: [1.0, 0.42, 0.12],
+  7: [0.98, 0.36, 0.66],
+};
+
+async function main() {
+  const glCanvas = document.getElementById('gl-canvas');
+  const fxCanvas = document.getElementById('fx-canvas');
+  const gl = glCanvas.getContext('webgl2', {
+    alpha: false,
+    antialias: true,
+    powerPreference: 'high-performance',
+  });
+  if (!gl) return;
+
+  // 1. Load Blood WebAssembly Engine (Full 10,000 Islanders!)
+  const sim = await loadBattleWasm('./civ.wasm?v=44');
+  sim.init(7331);
+
+  // 2. Build Handcrafted Procedural Low-Poly 3D Models
+  const models = {
+    islander: buildIslanderGeometry(),
+    tiki: buildTikiTotemGeometry(),
+    cottage: buildCottageGeometry(),
+    pine: buildPineTreeGeometry(),
+    oak: buildOakTreeGeometry(),
+    rock: buildRockGeometry(),
+    sailboat: buildSailboatGeometry(),
+    cloud: buildCloudGeometry(),
+    meteor: buildMeteorGeometry(),
+    ice: buildIceCrystalGeometry(),
+    banner: buildBannerGeometry(),
+  };
+
+  // 3. Initialize Core WebGL2 3D Engine & All 3D VFX Systems
+  const terrain = createTerrain3D(gl);
+  const waterSky = createWaterSky3D(gl);
+  const islanders = createWarriors3D(gl, models.islander);
+  const props = createProps3D(gl, models);
+
+  const meteorVfx = createMeteorVfx(gl, models.meteor);
+  const vortexVfx = createVortexVfx(gl);
+  const lightningVfx = createLightningVfx(gl);
+  const freezeVfx = createFreezeVfx(gl, models.ice);
+  const firestormVfx = createFirestormVfx(gl);
+  const spawnBeamVfx = createReinforceVfx(gl, models.banner);
+  const popSparks = createCombatSparksVfx(gl);
+  const targetReticle = createTargetReticle(gl);
+
+  const celebrationFx = createCelebrationFx(fxCanvas);
+  const audio = createBattleAudio();
+
+  // 4. Lightweight Speedrun HUD Wiring
+  const aliveEl = document.getElementById('pg-alive');
+  const timerEl = document.getElementById('pg-timer');
+  const leaderboardBtn = document.getElementById('btn-leaderboard');
+  const soundBtn = document.getElementById('btn-sound');
+  const resetBtn = document.getElementById('btn-reset-island');
+  const worldKillLayer = document.getElementById('world-kill-layer');
+  const techStats = document.getElementById('tech-stats');
+
+  // Speedrun 10,000 -> 0 Run State & Zero-Lag Local Telemetry Collector
+  const POWER_METRIC_KEY = {
+    7: 'party',
+    2: 'zap',
+    3: 'meteor',
+    4: 'freeze',
+    5: 'tornado',
+    6: 'fire',
+  };
+  const COMBO_METRIC_KEY = {
+    1: 'firenado',
+    2: 'thundernado',
+    3: 'blizzardnado',
+    4: 'volcano',
+    5: 'shatter',
+    6: 'rave',
+    7: 'steam',
+  };
+  const DEVICE_KIND = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ? 'mobile' : 'desktop';
+
+  let runState = 'ready'; // 'ready' | 'running' | 'done'
+  let runStartMs = 0;
+  let runFinalMs = 0;
+  let runPowersUsed = 0;
+  let localResetSeq = 0;
+  let runTelemetryFlushed = false;
+  let runBaseDrowned = 0;
+  let runBaseBurned = 0;
+  let runBaseDirect = 0;
+  let runPowerCounts = { party: 0, zap: 0, meteor: 0, freeze: 0, tornado: 0, fire: 0 };
+  let runComboCounts = { firenado: 0, thundernado: 0, blizzardnado: 0, volcano: 0, shatter: 0, rave: 0, steam: 0 };
+
+  function resetTelemetryCounters() {
+    const m = sim.views().meta;
+    runTelemetryFlushed = false;
+    runBaseDrowned = m[13] >>> 0;
+    runBaseBurned = m[14] >>> 0;
+    runBaseDirect = m[15] >>> 0;
+    runPowerCounts = { party: 0, zap: 0, meteor: 0, freeze: 0, tornado: 0, fire: 0 };
+    runComboCounts = { firenado: 0, thundernado: 0, blizzardnado: 0, volcano: 0, shatter: 0, rave: 0, steam: 0 };
+  }
+
+  function flushRunTelemetry(completed, useBeacon = false) {
+    if (runTelemetryFlushed || runPowersUsed <= 0) return;
+    runTelemetryFlushed = true;
+    const m = sim.views().meta;
+    const aliveNow = m[3] >>> 0;
+    const drowned = Math.max(0, (m[13] >>> 0) - runBaseDrowned);
+    const burned = Math.max(0, (m[14] >>> 0) - runBaseBurned);
+    const direct = Math.max(0, (m[15] >>> 0) - runBaseDirect);
+    const durationMs = completed
+      ? runFinalMs
+      : (runStartMs > 0 ? Math.max(0, Math.round(performance.now() - runStartMs)) : 0);
+    const payload = JSON.stringify({
+      playerId: leaderboard.getProfile().playerId,
+      completed: Boolean(completed),
+      durationMs,
+      kills: completed ? NUM_AGENTS : Math.max(0, NUM_AGENTS - aliveNow),
+      drowned,
+      burned,
+      direct,
+      powers: { ...runPowerCounts },
+      combos: { ...runComboCounts },
+      device: DEVICE_KIND,
+    });
+    try {
+      const sentByBeacon = useBeacon
+        && typeof navigator !== 'undefined'
+        && typeof navigator.sendBeacon === 'function'
+        && navigator.sendBeacon('/api/telemetry', new Blob([payload], { type: 'application/json' }));
+      if (!sentByBeacon) {
+        fetch('/api/telemetry', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  function resetRunState() {
+    runState = 'ready';
+    runStartMs = 0;
+    runFinalMs = 0;
+    runPowersUsed = 0;
+    resetTelemetryCounters();
+    celebrationFx.stop();
+    if (timerEl) {
+      timerEl.classList.remove('is-running', 'is-done');
+      timerEl.textContent = '0.00s';
+    }
+  }
+
+  function startRunIfNeeded(powerId) {
+    if (powerId === 8) return;
+    if (runState === 'ready') {
+      runState = 'running';
+      runStartMs = performance.now();
+      runPowersUsed = 0;
+      resetTelemetryCounters();
+      if (timerEl) {
+        timerEl.classList.remove('is-done');
+        timerEl.classList.add('is-running');
+      }
+    }
+    if (runState === 'running') {
+      runPowersUsed += 1;
+      const pk = POWER_METRIC_KEY[powerId];
+      if (pk) runPowerCounts[pk] += 1;
+    }
+  }
+
+  function worldCoordsForGrid(gx, gy) {
+    const { grid } = sim.views();
+    const h = Math.max(sampleTerrainHeight(grid, gx, gy), SEA_LEVEL);
+    return { wx: (gx - 32) * WORLD_SCALE, wy: h * HEIGHT_SCALE, wz: (gy - 32) * WORLD_SCALE };
+  }
+
+  function fire3DCelebrationBeams() {
+    const spots = [
+      [32, 32, 2], [20, 22, 0], [44, 22, 1], [44, 42, 3], [20, 42, 2],
+    ];
+    spots.forEach(([gx, gy, col], idx) => {
+      setTimeout(() => {
+        const pos = worldCoordsForGrid(gx, gy);
+        spawnBeamVfx.trigger(pos.wx, pos.wy, pos.wz, col);
+      }, idx * 140);
+    });
+  }
+
+  const leaderboard = createLeaderboardUI({
+    onPlayAgain: () => resetIslandRun(),
+    onTop10Celebrate: () => {
+      celebrationFx.launchTop10();
+      fire3DCelebrationBeams();
+      audio.playTop10Celebration();
+      camera.setAutoOrbit(true);
+    },
+  });
+
+  // ── Fortnite-Style 3D World-Anchored Kill Poppers ─────────────────────────
+  const KILL_POWER_META = {
+    2: { icon: '⚡', label: 'LIGHTNING', accent: '#fbbf24' },
+    3: { icon: '☄️', label: 'METEOR', accent: '#fb923c' },
+    5: { icon: '🌪️', label: 'TORNADO', accent: '#a78bfa' },
+    6: { icon: '🔥', label: 'WILDFIRE', accent: '#f97316' },
+  };
+
+  const MAX_WORLD_POPPERS = 6;
+  const worldPoppers = [];
+  let activeKillPopper = null;
+
+  function findNewestVortexSlot(meta, gx, gy) {
+    let bestSlot = -1;
+    let bestScore = -1e9;
+    for (let k = 0; k < 128; k++) {
+      const base = 32 + k * 3;
+      const vt = (meta[base] >>> 0) & 0x1ff;
+      if (vt === 0) continue;
+      const vx = meta[base + 1] * 0.01;
+      const vy = meta[base + 2] * 0.01;
+      const d = Math.hypot(vx - gx, vy - gy);
+      const score = vt - d * 18;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSlot = k;
+      }
+    }
+    return bestSlot;
+  }
+
+  function clearWorldKillPoppers() {
+    activeKillPopper = null;
+    for (const p of worldPoppers) {
+      if (p.bumpTimer) clearTimeout(p.bumpTimer);
+      p.el.remove();
+    }
+    worldPoppers.length = 0;
+  }
+
+  function applyKillMagnitudeClass(popper, total) {
+    popper.el.classList.toggle('is-big', total >= 80 && total < 220);
+    popper.el.classList.toggle('is-mega', total >= 220);
+  }
+
+  function triggerPopperBump(popper) {
+    popper.el.classList.add('is-bump');
+    if (popper.bumpTimer) clearTimeout(popper.bumpTimer);
+    popper.bumpTimer = setTimeout(() => {
+      popper.el.classList.remove('is-bump');
+      popper.bumpTimer = 0;
+    }, 150);
+  }
+
+  function spawnMiniTickFloater(popper, delta, kind) {
+    if (delta <= 0 || !popper.bodyEl) return;
+    const tickEl = document.createElement('span');
+    tickEl.className = `fn-tick ${kind === 'drown' ? 'fn-tick-drown' : 'fn-tick-burn'}`;
+    tickEl.textContent = kind === 'drown' ? `+${delta} 🌊` : `+${delta} 🔥`;
+    const spread = (Math.random() - 0.35) * 28;
+    tickEl.style.setProperty('--dx0', `${Math.round(spread * 0.25)}px`);
+    tickEl.style.setProperty('--dx1', `${Math.round(spread * 0.65 + 8)}px`);
+    tickEl.style.setProperty('--dx2', `${Math.round(spread + 18)}px`);
+    popper.bodyEl.appendChild(tickEl);
+    setTimeout(() => tickEl.remove(), 540);
+  }
+
+  function renderPopperAdds(popper) {
+    const key = `${popper.initial}|${popper.drowned}|${popper.burned}|${popper.shatter ? 1 : 0}`;
+    if (popper.lastAddsKey === key) return;
+    popper.lastAddsKey = key;
+    const parts = [];
+    if (popper.shatter) {
+      parts.push('<span class="fn-chip fn-chip-shatter">❄️💥 SHATTER</span>');
+    }
+    if (popper.drowned > 0) {
+      parts.push(`<span class="fn-chip fn-chip-drown">+${popper.drowned.toLocaleString('en-US')} 🌊</span>`);
+    }
+    if (popper.burned > 0) {
+      parts.push(`<span class="fn-chip fn-chip-burn">+${popper.burned.toLocaleString('en-US')} 🔥</span>`);
+    }
+    popper.addsEl.innerHTML = parts.join('');
+  }
+
+  function spawnWorldKillPopper(powerId, wx, wy, wz, gx, gy, initialKills, baseDrowned, baseBurned, resetGen, meta) {
+    const info = KILL_POWER_META[powerId];
+    if (!info || !worldKillLayer) return;
+    const now = performance.now();
+
+    if (activeKillPopper) {
+      const prev = activeKillPopper;
+      activeKillPopper = null;
+      if (prev.waitingForKill) {
+        if (prev.bumpTimer) clearTimeout(prev.bumpTimer);
+        prev.el.remove();
+        const idx = worldPoppers.indexOf(prev);
+        if (idx >= 0) worldPoppers.splice(idx, 1);
+      } else {
+        prev.frozen = true;
+        if (prev.displayTotal < prev.targetTotal) {
+          prev.displayTotal = prev.targetTotal;
+          prev.countEl.textContent = prev.targetTotal.toLocaleString('en-US');
+        }
+        prev.expiresAt = Math.min(prev.expiresAt, now + 450);
+      }
+    }
+
+    while (worldPoppers.length >= MAX_WORLD_POPPERS) {
+      const oldest = worldPoppers.shift();
+      if (oldest.bumpTimer) clearTimeout(oldest.bumpTimer);
+      oldest.el.remove();
+    }
+
+    const el = document.createElement('div');
+    el.className = initialKills > 0 ? 'fn-kill' : 'fn-kill is-waiting';
+    el.style.setProperty('--fn-accent', info.accent);
+    el.innerHTML = `
+      <div class="fn-kill-body">
+        <div class="fn-main">
+          <span class="fn-icon">${info.icon}</span>
+          <span class="fn-count">${initialKills.toLocaleString('en-US')}</span>
+        </div>
+        <div class="fn-adds"></div>
+      </div>
+    `;
+    worldKillLayer.appendChild(el);
+
+    const popper = {
+      el,
+      bodyEl: el.querySelector('.fn-kill-body'),
+      countEl: el.querySelector('.fn-count'),
+      addsEl: el.querySelector('.fn-adds'),
+      powerId,
+      icon: info.icon,
+      label: info.label,
+      wx,
+      wy,
+      wz,
+      vortexSlot: powerId === 5 ? findNewestVortexSlot(meta, gx, gy) : -1,
+      initial: initialKills,
+      baseDrowned,
+      baseBurned,
+      resetGen,
+      drowned: 0,
+      burned: 0,
+      pendingDrownFloater: 0,
+      pendingBurnFloater: 0,
+      lastFloaterAt: now,
+      displayTotal: initialKills,
+      targetTotal: initialKills,
+      createdAt: now,
+      expiresAt: now + (initialKills > 0 ? 1150 : 2200),
+      fadeStartedAt: 0,
+      frozen: false,
+      waitingForKill: initialKills === 0,
+      shatter: false,
+      lastAddsKey: '',
+      lastTickRollAt: now,
+      bumpTimer: 0,
+      screenX: -999,
+      screenY: -999,
+    };
+
+    applyKillMagnitudeClass(popper, initialKills);
+    renderPopperAdds(popper);
+    if (initialKills > 0) triggerPopperBump(popper);
+    if (lastMatrices) positionWorldPopper(popper, lastMatrices.viewProj, now);
+
+    worldPoppers.push(popper);
+    activeKillPopper = popper;
+  }
+
+  function positionWorldPopper(popper, vp, now) {
+    const ageSec = Math.max(0, (now - popper.createdAt) * 0.001);
+    const liftY = (popper.powerId === 5 ? 9.5 : 3.2) + Math.min(2.4, ageSec * 1.15);
+    const p = projectPoint(vp, popper.wx, popper.wy + liftY, popper.wz, viewW, viewH);
+    if (!p || p.w <= 1e-4) {
+      popper.el.style.opacity = '0';
+      return;
+    }
+    const padX = Math.min(72, viewW * 0.16);
+    const minY = viewW <= 720 ? 172 : 148;
+    const sx = Math.max(padX, Math.min(viewW - padX, p.x));
+    const sy = Math.max(minY, Math.min(viewH - 134, p.y));
+    popper.screenX = sx;
+    popper.screenY = sy;
+    popper.el.style.opacity = '1';
+    popper.el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
+  }
+
+  function updateWorldKillPoppers(meta, grid, vp, now) {
+    if (worldPoppers.length === 0) return;
+
+    if (activeKillPopper) {
+      const p = activeKillPopper;
+      if (meta[16] !== p.resetGen) {
+        clearWorldKillPoppers();
+        return;
+      }
+
+      if (p.vortexSlot >= 0) {
+        const vb = 32 + p.vortexSlot * 3;
+        if (((meta[vb] >>> 0) & 0x1ff) > 0) {
+          const vgx = meta[vb + 1] * 0.01;
+          const vgy = meta[vb + 2] * 0.01;
+          const vh = Math.max(sampleTerrainHeight(grid, vgx, vgy), SEA_LEVEL);
+          p.wx = (vgx - 32) * WORLD_SCALE;
+          p.wy = vh * HEIGHT_SCALE;
+          p.wz = (vgy - 32) * WORLD_SCALE;
+        }
+      }
+
+      const curDrowned = meta[13] >>> 0;
+      const curBurned = meta[14] >>> 0;
+      const drowned = curDrowned >= p.baseDrowned ? (curDrowned - p.baseDrowned) : 0;
+      const burned = curBurned >= p.baseBurned ? (curBurned - p.baseBurned) : 0;
+      const deltaDrown = drowned - p.drowned;
+      const deltaBurn = burned - p.burned;
+      const nextTarget = p.initial + drowned + burned;
+
+      if (nextTarget > p.targetTotal) {
+        const wasWaiting = p.waitingForKill;
+        if (wasWaiting) {
+          p.waitingForKill = false;
+          p.createdAt = now;
+          p.expiresAt = now + 1150;
+          p.displayTotal = nextTarget;
+          p.countEl.textContent = nextTarget.toLocaleString('en-US');
+          p.el.classList.remove('is-waiting');
+        }
+        p.drowned = drowned;
+        p.burned = burned;
+        p.targetTotal = nextTarget;
+        if (!wasWaiting && deltaDrown > 0) p.pendingDrownFloater += deltaDrown;
+        if (!wasWaiting && deltaBurn > 0) p.pendingBurnFloater += deltaBurn;
+        renderPopperAdds(p);
+        applyKillMagnitudeClass(p, nextTarget);
+        triggerPopperBump(p);
+      }
+
+      if ((p.pendingDrownFloater > 0 || p.pendingBurnFloater > 0) && (now - p.lastFloaterAt) >= 90) {
+        if (p.pendingDrownFloater > 0) {
+          spawnMiniTickFloater(p, p.pendingDrownFloater, 'drown');
+          p.pendingDrownFloater = 0;
+        }
+        if (p.pendingBurnFloater > 0) {
+          spawnMiniTickFloater(p, p.pendingBurnFloater, 'burn');
+          p.pendingBurnFloater = 0;
+        }
+        p.lastFloaterAt = now;
+      }
+
+      if (p.displayTotal < p.targetTotal && (now - p.lastTickRollAt) >= 16) {
+        const diff = p.targetTotal - p.displayTotal;
+        const inc = diff <= 4 ? 1 : Math.ceil(diff * 0.45);
+        p.displayTotal = Math.min(p.targetTotal, p.displayTotal + inc);
+        p.lastTickRollAt = now;
+        p.countEl.textContent = p.displayTotal.toLocaleString('en-US');
+      }
+    }
+
+    for (let i = worldPoppers.length - 1; i >= 0; i--) {
+      const p = worldPoppers[i];
+      positionWorldPopper(p, vp, now);
+      if (!p.fadeStartedAt && now >= p.expiresAt) {
+        if (p.waitingForKill) {
+          if (p.bumpTimer) clearTimeout(p.bumpTimer);
+          p.el.remove();
+          worldPoppers.splice(i, 1);
+          if (activeKillPopper === p) activeKillPopper = null;
+          continue;
+        }
+        if (p.displayTotal < p.targetTotal) {
+          p.displayTotal = p.targetTotal;
+          p.countEl.textContent = p.targetTotal.toLocaleString('en-US');
+        }
+        p.fadeStartedAt = now;
+        p.el.classList.add('is-fading');
+        if (activeKillPopper === p) activeKillPopper = null;
+      }
+      if (p.fadeStartedAt && (now - p.fadeStartedAt) >= 260) {
+        if (p.bumpTimer) clearTimeout(p.bumpTimer);
+        p.el.remove();
+        worldPoppers.splice(i, 1);
+      }
+    }
+  }
+
+  function updateHud(meta, stepMs, fps, now) {
+    const alive = meta[3] >>> 0;
+    if (aliveEl) aliveEl.textContent = alive.toLocaleString('en-US');
+    if (timerEl && runState === 'running') {
+      timerEl.textContent = formatRunTime(now - runStartMs);
+    }
+    if (techStats) {
+      techStats.textContent = `${alive.toLocaleString('en-US')} · ${stepMs.toFixed(2)}ms · ${Math.round(fps)}fps · 13KB`;
+    }
+  }
+
+  // 5. State, Hover Reticle & Responsive Canvas
+  let activePower = 3; // Start with Meteor armed so players immediately blast islanders!
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  let lastMatrices = null;
+  let hoverHit = null;
+  let terrainDirty = true;
+  let propsDirty = true;
+  let lastResetGen = 0;
+
+  function resize() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    glCanvas.width = Math.max(1, Math.floor(viewW * dpr));
+    glCanvas.height = Math.max(1, Math.floor(viewH * dpr));
+    fxCanvas.width = glCanvas.width;
+    fxCanvas.height = glCanvas.height;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function firePowerVisualsAndSim(powerId, arg, gx, gy) {
+    const { wx, wy, wz } = worldCoordsForGrid(gx, gy);
+
+    const preMeta = sim.views().meta;
+    const preDirect = preMeta[15] >>> 0;
+    const preDrowned = preMeta[13] >>> 0;
+    const preBurned = preMeta[14] >>> 0;
+    sim.power(powerId, arg, gx, gy);
+    terrainDirty = true;
+    if (powerId === 3 || powerId === 6 || powerId === 8) propsDirty = true;
+
+    if (KILL_POWER_META[powerId]) {
+      const postMeta = sim.views().meta;
+      const postDirect = postMeta[15] >>> 0;
+      const initialKills = postDirect >= preDirect ? (postDirect - preDirect) : 0;
+      if (powerId === 3 && initialKills > 0) {
+        terrain.addBloodBlast(gx, gy, initialKills);
+      }
+      spawnWorldKillPopper(powerId, wx, wy, wz, gx, gy, initialKills, preDrowned, preBurned, postMeta[16], postMeta);
+    } else if (powerId === 8) {
+      clearWorldKillPoppers();
+      resetRunState();
+    }
+
+    if (powerId <= 7) powerDock.pulseButton(powerId);
+    if (powerId === 1) {
+      spawnBeamVfx.trigger(wx, wy, wz, 3);
+    } else if (powerId === 7) {
+      spawnBeamVfx.trigger(wx, wy, wz, 2);
+      audio.playTikiParty();
+    } else if (powerId === 2) {
+      lightningVfx.trigger(wx, wy, wz, [1.0, 0.90, 0.35]);
+      audio.playLightning();
+    } else if (powerId === 3) {
+      audio.playMeteorImpact();
+    } else if (powerId === 4) {
+      freezeVfx.trigger(wx, wy, wz);
+      audio.playFreeze();
+    } else if (powerId === 5) {
+      audio.playVortex();
+    } else if (powerId === 6) {
+      audio.playFirestorm();
+    } else if (powerId === 8) {
+      audio.playReset();
+    }
+  }
+
+  function triggerPower(powerId, gx, gy) {
+    if (powerId !== 8 && (gx < 3 || gx > 61 || gy < 3 || gy > 61)) return;
+    startRunIfNeeded(powerId);
+
+    if (powerId === 3) {
+      const { wx, wy, wz } = worldCoordsForGrid(gx, gy);
+      const spawnSeq = localResetSeq;
+      audio.playMeteorLaunch();
+      powerDock.pulseButton(3);
+      meteorVfx.spawn(wx, wy, wz, 0.28, () => {
+        if (spawnSeq !== localResetSeq) return;
+        firePowerVisualsAndSim(3, 0, gx, gy);
+      });
+    } else {
+      firePowerVisualsAndSim(powerId, 0, gx, gy);
+    }
+  }
+
+  function resetIslandRun() {
+    localResetSeq += 1;
+    if (runState === 'running' && runPowersUsed > 0) {
+      flushRunTelemetry(false, true);
+    }
+    terrain.clearBlood();
+    firePowerVisualsAndSim(8, 0, 32, 32);
+    islanders.syncAgents(sim.views().agents, NUM_AGENTS);
+  }
+
+  window.addEventListener('pagehide', (e) => {
+    if (e.persisted) return;
+    if (runState === 'running' && runPowersUsed > 0) {
+      flushRunTelemetry(false, true);
+    }
+  });
+
+  // 6. Camera + Buttons + Tactile Vector Toy Dock
+  const camera = createCamera3D(glCanvas, {
+    onTap: (cx, cy) => {
+      if (leaderboard.isOpen()) return;
+      if (activePower === 0 || !lastMatrices) return;
+      const rect = glCanvas.getBoundingClientRect();
+      const hit = raycastIsland(
+        lastMatrices.invViewProj,
+        cx - rect.left,
+        cy - rect.top,
+        rect.width,
+        rect.height,
+        sim.views().grid,
+      );
+      if (hit) triggerPower(activePower, hit.gx, hit.gy);
+    },
+    onHover: (cx, cy) => {
+      if (cx == null || cy == null || activePower === 0 || !lastMatrices || leaderboard.isOpen()) {
+        hoverHit = null;
+        return;
+      }
+      const rect = glCanvas.getBoundingClientRect();
+      hoverHit = raycastIsland(
+        lastMatrices.invViewProj,
+        cx - rect.left,
+        cy - rect.top,
+        rect.width,
+        rect.height,
+        sim.views().grid,
+      );
+    },
+  });
+  camera.reset(viewW < viewH);
+  camera.setAutoOrbit(true);
+
+  leaderboardBtn?.addEventListener('click', () => {
+    leaderboard.openLeaderboard();
+  });
+
+  soundBtn?.addEventListener('click', () => {
+    const next = !audio.isEnabled();
+    audio.setEnabled(next);
+    soundBtn.textContent = next ? '🔊' : '🔇';
+    if (next) audio.playSelectPower();
+  });
+
+  resetBtn?.addEventListener('click', () => {
+    resetIslandRun();
+  });
+
+  const powerDock = createPowerDock3D(document.getElementById('power-dock-host'), {
+    onSelectPower: (id) => {
+      activePower = id;
+      audio.playSelectPower();
+    },
+  });
+  powerDock.setActivePower(activePower);
+
+  // Lightweight frame-time tracking
+  const frameMsRing = new Float32Array(120);
+  let frameMsIdx = 0;
+  let frameMsCount = 0;
+
+  // Sync initial terrain, props & all 10,000 living islanders
+  terrain.updateTextures(sim.views().grid);
+  props.syncFromGrid(sim.views().grid, 0);
+  islanders.syncAgents(sim.views().agents, NUM_AGENTS);
+  terrainDirty = false;
+  propsDirty = false;
+  lastResetGen = sim.views().meta[16];
+
+  // 7. Silky-Smooth 120fps Master 3D Speedrun Loop
+  let lastTs = performance.now();
+  let fpsEma = 60;
+  let frameNum = 0;
+  let accLocal = 0;
+  let lastPropSyncTick = 0;
+  const MAX_VORTICES = 128;
+  const VORTEX_META_BASE = 32;
+  const MAX_PARTIES = 32;
+  const PARTY_META_BASE = 416;
+  const vortexSmoothArr = new Float32Array(MAX_VORTICES);
+  const vortexElemArr = new Uint8Array(MAX_VORTICES);
+  const stormZapSlots = [];
+  const blizzSlots = [];
+  const activeParties = [];
+  let lastComboSeq = (sim.views().meta[28] >>> 8);
+  let lastStormZapAt = 0;
+  let lastBlizzBurstAt = 0;
+  let lastRaveBeamAt = 0;
+  let lastRaveZapAt = 0;
+  let raveBeamColorIdx = 0;
+  let raveSmooth = 0;
+  let lastFewSmooth = 0;
+
+  function triggerComboCelebration(comboId, gx, gy) {
+    const ck = COMBO_METRIC_KEY[comboId];
+    if (ck && runState === 'running') runComboCounts[ck] += 1;
+    const { wx, wy, wz } = worldCoordsForGrid(gx, gy);
+    if (comboId === 1) {
+      audio.playFirenado();
+      terrainDirty = true;
+    } else if (comboId === 2) {
+      lightningVfx.trigger(wx, wy, wz, [0.35, 0.94, 1.0]);
+      lightningVfx.trigger(wx + 3.5, wy, wz - 2.5, [1.0, 0.92, 0.32]);
+      audio.playThundernado();
+    } else if (comboId === 3) {
+      freezeVfx.trigger(wx, wy, wz);
+      audio.playBlizzardnado();
+      terrainDirty = true;
+    } else if (comboId === 4) {
+      audio.playVolcanoEruption();
+      terrainDirty = true;
+      meteorVfx.spawn(wx, wy, wz, 0.08, () => {});
+      const targets = [
+        [19, 21], [44, 20], [47, 36], [42, 46], [24, 46], [17, 34], [32, 16],
+      ];
+      targets.forEach(([tx, ty], idx) => {
+        setTimeout(() => {
+          const pos = worldCoordsForGrid(tx, ty);
+          audio.playMeteorLaunch();
+          meteorVfx.spawn(pos.wx, pos.wy, pos.wz, 0.30, () => {
+            audio.playMeteorImpact();
+          });
+        }, 80 + idx * 145);
+      });
+    } else if (comboId === 5) {
+      freezeVfx.trigger(wx, wy, wz);
+      freezeVfx.trigger(wx + 4.8, wy, wz + 2.8);
+      freezeVfx.trigger(wx - 4.4, wy, wz - 3.0);
+      lightningVfx.trigger(wx, wy, wz, [0.42, 0.96, 1.0]);
+      audio.playIceShatter();
+      if (activeKillPopper) {
+        activeKillPopper.shatter = true;
+        activeKillPopper.el.style.setProperty('--fn-accent', '#22d3ee');
+        renderPopperAdds(activeKillPopper);
+        triggerPopperBump(activeKillPopper);
+      }
+    } else if (comboId === 6) {
+      spawnBeamVfx.trigger(wx, wy, wz, 2);
+      lightningVfx.trigger(wx, wy, wz, [1.0, 0.30, 0.85]);
+      lightningVfx.trigger(wx + 4.0, wy, wz - 3.0, [0.25, 0.95, 1.0]);
+      lightningVfx.trigger(wx - 4.0, wy, wz + 3.0, [1.0, 0.92, 0.25]);
+      audio.playRaveDrop();
+    } else if (comboId === 7) {
+      freezeVfx.trigger(wx, wy, wz);
+      audio.playSteamQuench();
+      terrainDirty = true;
+    }
+  }
+
+  function frame(ts) {
+    const rawDtMs = Math.max(0.5, ts - lastTs);
+    if (frameNum > 4 && rawDtMs < 200) {
+      frameMsRing[frameMsIdx] = rawDtMs;
+      frameMsIdx = (frameMsIdx + 1) % 120;
+      if (frameMsCount < 120) frameMsCount++;
+    }
+    const dt = Math.min(0.05, Math.max(0.001, rawDtMs / 1000));
+    lastTs = ts;
+    fpsEma = fpsEma * 0.92 + (1 / dt) * 0.08;
+    const timeSec = ts * 0.001;
+    frameNum += 1;
+
+    let stepped = false;
+    accLocal += dt * 30;
+    let steps = Math.min(2, Math.floor(accLocal));
+    accLocal -= steps;
+    while (steps-- > 0) {
+      sim.step();
+      stepped = true;
+    }
+    const subTick = Math.max(0, Math.min(1, accLocal));
+
+    const { meta, grid, agents } = sim.views();
+    const tick = meta[0];
+    const alive = meta[3] >>> 0;
+    const resetGen = meta[16];
+    if (resetGen !== lastResetGen) {
+      lastResetGen = resetGen;
+      lastComboSeq = (meta[28] >>> 8);
+      terrain.clearBlood();
+      terrainDirty = true;
+      propsDirty = true;
+    }
+
+    const comboRaw = meta[28] >>> 0;
+    const comboSeq = comboRaw >>> 8;
+    if (comboSeq !== lastComboSeq) {
+      lastComboSeq = comboSeq;
+      const comboId = comboRaw & 0xff;
+      if (comboId > 0) {
+        triggerComboCelebration(comboId, meta[29] * 0.01, meta[30] * 0.01);
+      }
+    }
+
+    // Detect 10,000 -> 0 Speedrun Completion!
+    if (runState === 'running' && alive === 0) {
+      runState = 'done';
+      runFinalMs = Math.max(1200, Math.round(performance.now() - runStartMs));
+      flushRunTelemetry(true, false);
+      if (timerEl) {
+        timerEl.textContent = formatRunTime(runFinalMs);
+        timerEl.classList.remove('is-running');
+        timerEl.classList.add('is-done');
+      }
+      leaderboard.handleRunComplete(runFinalMs, runPowersUsed).then((res) => {
+        if (!res?.projectedTop10) {
+          celebrationFx.launchClear();
+          audio.playVictory();
+        }
+      });
+    }
+
+    // Smooth final-survivor spotlight beacon when <= 25 islanders remain
+    const targetLastFew = (alive > 0 && alive <= 25) ? 1.0 : 0.0;
+    lastFewSmooth += (targetLastFew - lastFewSmooth) * Math.min(1, dt * 6);
+
+    meteorVfx.update(dt);
+    lightningVfx.update(dt);
+    freezeVfx.update(dt);
+    spawnBeamVfx.update(dt);
+    if (stepped) {
+      popSparks.sampleSim(agents, NUM_AGENTS, grid, (ax, ay) => {
+        terrain.addBloodSplat(ax, ay, 14);
+      });
+      islanders.syncAgents(agents, NUM_AGENTS);
+    }
+    popSparks.update(dt);
+
+    // Sync active Tiki Party Bonfires + Electric Tiki Rave spectacle
+    activeParties.length = 0;
+    let ravePartyPos = null;
+    const partyMeta = meta[8] >>> 0;
+    const isRaveActive = (partyMeta & 0x1000) !== 0 && (partyMeta & 0xfff) > 0;
+    if ((partyMeta & 0xfff) > 0) {
+      for (let k = 0; k < MAX_PARTIES; k++) {
+        const pb = PARTY_META_BASE + k * 3;
+        const pRaw = meta[pb] >>> 0;
+        if ((pRaw & 0xfff) > 0) {
+          const pgx = meta[pb + 1] * 0.01;
+          const pgy = meta[pb + 2] * 0.01;
+          const ph = Math.max(sampleTerrainHeight(grid, pgx, pgy), SEA_LEVEL) * HEIGHT_SCALE;
+          const pt = { wx: (pgx - 32) * WORLD_SCALE, wy: ph, wz: (pgy - 32) * WORLD_SCALE };
+          activeParties.push(pt);
+          if ((pRaw & 0x1000) !== 0) ravePartyPos = pt;
+        }
+      }
+    }
+    props.setPartyTotems(activeParties);
+    const targetRave = isRaveActive ? 1.0 : 0.0;
+    raveSmooth += (targetRave - raveSmooth) * Math.min(1, dt * 6);
+
+    if (ravePartyPos) {
+      if ((ts - lastRaveBeamAt) >= 560) {
+        lastRaveBeamAt = ts;
+        raveBeamColorIdx = (raveBeamColorIdx + 1) & 3;
+        spawnBeamVfx.trigger(ravePartyPos.wx, ravePartyPos.wy, ravePartyPos.wz, raveBeamColorIdx);
+      }
+      if ((ts - lastRaveZapAt) >= 440) {
+        lastRaveZapAt = ts;
+        const a = Math.random() * Math.PI * 2;
+        const r = 4.5 + Math.random() * 8.5;
+        const neonPalette = [
+          [1.0, 0.25, 0.85],
+          [0.20, 0.95, 1.0],
+          [1.0, 0.92, 0.20],
+          [0.25, 1.0, 0.55],
+        ];
+        lightningVfx.trigger(ravePartyPos.wx + Math.cos(a) * r, ravePartyPos.wy, ravePartyPos.wz + Math.sin(a) * r, neonPalette[(raveBeamColorIdx + 1) & 3]);
+      }
+    }
+
+    let maxVortexSmooth = 0;
+    stormZapSlots.length = 0;
+    blizzSlots.length = 0;
+    for (let k = 0; k < MAX_VORTICES; k++) {
+      const rawV = meta[VORTEX_META_BASE + k * 3] >>> 0;
+      const vt = rawV & 0x1ff;
+      if (vt > 0) {
+        vortexElemArr[k] = (rawV >>> 9) & 0x7;
+        if (vortexElemArr[k] === 2) stormZapSlots.push(k);
+        if (vortexElemArr[k] === 3) blizzSlots.push(k);
+      }
+      const targetRatio = vt > 0 ? Math.min(1, vt / 18) : 0;
+      vortexSmoothArr[k] += (targetRatio - vortexSmoothArr[k]) * Math.min(1, dt * 8);
+      if (vortexSmoothArr[k] > maxVortexSmooth) maxVortexSmooth = vortexSmoothArr[k];
+    }
+
+    // EVERY active Thunder Tornado discharges simultaneous 3D lightning bolts (up to 200 live strikes!)
+    if (stormZapSlots.length > 0 && (ts - lastStormZapAt) >= 220) {
+      lastStormZapAt = ts;
+      const boltsPerStorm = stormZapSlots.length <= 8 ? 2 : 1;
+      for (let i = 0; i < stormZapSlots.length; i++) {
+        const sb = VORTEX_META_BASE + stormZapSlots[i] * 3;
+        const cx = meta[sb + 1] * 0.01;
+        const cy = meta[sb + 2] * 0.01;
+        for (let b = 0; b < boltsPerStorm; b++) {
+          const sgx = cx + (Math.random() - 0.5) * 9;
+          const sgy = cy + (Math.random() - 0.5) * 9;
+          const sp = worldCoordsForGrid(sgx, sgy);
+          lightningVfx.trigger(sp.wx, sp.wy, sp.wz, b === 0 ? [0.22, 0.95, 1.0] : [1.0, 0.92, 0.30]);
+        }
+      }
+    }
+
+    if (blizzSlots.length > 0 && (ts - lastBlizzBurstAt) >= 720) {
+      lastBlizzBurstAt = ts;
+      const count = Math.min(blizzSlots.length, 6);
+      for (let i = 0; i < count; i++) {
+        const bb = VORTEX_META_BASE + blizzSlots[i] * 3;
+        const bp = worldCoordsForGrid(meta[bb + 1] * 0.01, meta[bb + 2] * 0.01);
+        freezeVfx.trigger(bp.wx, bp.wy, bp.wz);
+      }
+    }
+
+    const totalShake = Math.min(1.5, meteorVfx.getShake() + lightningVfx.getShake() * 0.65 + (maxVortexSmooth * 0.14));
+    const flashAmt = lightningVfx.getFlash();
+
+    camera.update(dt, totalShake);
+    lastMatrices = camera.getMatrices(viewW, viewH);
+    const { viewProj: vp, eye, right: camRight, up: camUp } = lastMatrices;
+
+    if (terrainDirty || (stepped && (tick & 1) === 0)) {
+      terrain.updateTextures(grid);
+      terrainDirty = false;
+    }
+    const burningCount = meta[17];
+    if (propsDirty || (burningCount > 0 && tick - lastPropSyncTick >= 30)) {
+      props.syncFromGrid(grid, tick);
+      lastPropSyncTick = tick;
+      propsDirty = false;
+    }
+    const heightTex = terrain.getHeightTex();
+
+    // ── WebGL2 3D Render Passes ─────────────────────────────────────────────
+    gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+
+    waterSky.renderSky(timeSec, flashAmt);
+    terrain.render(vp, eye, timeSec, flashAmt);
+    props.render(vp, eye, timeSec);
+    waterSky.renderWater(vp, eye, heightTex, timeSec);
+    islanders.render(vp, eye, heightTex, agents, NUM_AGENTS, timeSec, subTick, camera.state.dist, raveSmooth, lastFewSmooth);
+
+    if (activePower > 0 && hoverHit) {
+      const rCol = POWER_COLORS_RGB[activePower] || [1, 1, 1];
+      targetReticle.render(vp, heightTex, hoverHit.gx, hoverHit.gy, POWER_RADIUS[activePower] || 5, rCol, timeSec, true);
+    }
+
+    popSparks.render(vp, camRight, camUp, timeSec);
+    if (burningCount > 0) {
+      firestormVfx.render(vp, camRight, camUp, grid, timeSec);
+    }
+    freezeVfx.render(vp, camRight, camUp, timeSec);
+    spawnBeamVfx.render(vp, camRight, camUp, timeSec);
+    for (let k = 0; k < MAX_VORTICES; k++) {
+      const vr = vortexSmoothArr[k];
+      if (vr > 0.01) {
+        const base = VORTEX_META_BASE + k * 3;
+        const vxGrid = meta[base + 1] * 0.01;
+        const vyGrid = meta[base + 2] * 0.01;
+        const vh = Math.max(sampleTerrainHeight(grid, vxGrid, vyGrid), SEA_LEVEL) * HEIGHT_SCALE;
+        vortexVfx.render(vp, camRight, camUp, (vxGrid - 32) * WORLD_SCALE, vh, (vyGrid - 32) * WORLD_SCALE, vr, timeSec + k * 2.17, vortexElemArr[k]);
+      }
+    }
+    meteorVfx.render(vp, camRight, camUp, timeSec);
+    lightningVfx.render(vp, camRight, camUp, timeSec);
+
+    if (worldPoppers.length > 0) {
+      updateWorldKillPoppers(meta, grid, vp, ts);
+    }
+
+    celebrationFx.updateAndRender(dt);
+
+    if (frameNum % 4 === 0) {
+      audio.update(meta);
+      updateHud(meta, sim.getStepMs(), fpsEma, performance.now());
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+main();
