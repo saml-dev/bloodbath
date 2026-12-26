@@ -12,9 +12,63 @@ const TOKEN_FILE = resolve(process.env.HOME || "", ".config/bloodbath/metrics-to
 const MIN_TIME_MS = 1200;
 const MAX_TIME_MS = 3_600_000;
 const MAX_BODY_BYTES = 2048;
+const MAX_SCORE_BODY_BYTES = 16384;
+const MAX_REPLAY_MOVES = 600;
+const MAX_REPLAY_JSON_BYTES = 14000;
+const MAX_REPLAY_IDLE_TICKS = 900;
+const MAX_REPLAY_TICK = 108000;
+const ALLOWED_REPLAY_POWERS = new Set([2, 3, 4, 5, 6, 7]);
 const MAX_STORED_ENTRIES = 500;
 const MAX_TRACKED_PLAYERS = 25_000;
 const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof"]);
+
+function sanitizeEntryId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.trim().slice(0, 24);
+  if (!/^[A-Za-z0-9_-]{8,24}$/.test(cleaned)) return "";
+  return cleaned;
+}
+
+function makeEntryId(): string {
+  return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+}
+
+function sanitizeReplay(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.v !== 1) return null;
+  const rawSeed = Number(obj.seed);
+  if (!Number.isFinite(rawSeed) || !Number.isInteger(rawSeed) || rawSeed < 1 || rawSeed > 0xffffffff) return null;
+  const seed = rawSeed >>> 0;
+  const rawIdle = Number(obj.idle);
+  if (!Number.isFinite(rawIdle) || !Number.isInteger(rawIdle) || rawIdle < 0 || rawIdle > MAX_REPLAY_IDLE_TICKS) return null;
+  if (!Array.isArray(obj.moves) || obj.moves.length === 0 || obj.moves.length > MAX_REPLAY_MOVES) return null;
+  const cleanMoves: Array<[number, number, number, number, number]> = [];
+  let prevTick = 0;
+  for (const item of obj.moves) {
+    if (!Array.isArray(item) || item.length !== 5) return null;
+    const t = Number(item[0]);
+    const p = Number(item[1]);
+    const x10 = Number(item[2]);
+    const y10 = Number(item[3]);
+    const flag = Number(item[4]);
+    if (
+      !Number.isInteger(t) || t < prevTick || t > MAX_REPLAY_TICK ||
+      !Number.isInteger(p) || !ALLOWED_REPLAY_POWERS.has(p) ||
+      !Number.isInteger(x10) || x10 < 30 || x10 > 610 ||
+      !Number.isInteger(y10) || y10 < 30 || y10 > 610 ||
+      (flag !== 0 && flag !== 1) ||
+      (flag === 1 && p !== 3)
+    ) {
+      return null;
+    }
+    prevTick = t;
+    cleanMoves.push([t, p, x10, y10, flag]);
+  }
+  const json = JSON.stringify({ v: 1, seed, idle: rawIdle, moves: cleanMoves });
+  if (json.length > MAX_REPLAY_JSON_BYTES) return null;
+  return json;
+}
 
 function clampInt(raw: unknown, min: number, max: number): number {
   const n = Number(raw);
@@ -128,11 +182,13 @@ function isSameOriginPost(req: Request, url: URL): boolean {
 
 interface StoredEntry {
   playerId: string;
+  entryId: string;
   name: string;
   timeMs: number;
   powersUsed: number;
   createdAt: number;
   updatedAt: number;
+  replayJson?: string | null;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -155,6 +211,7 @@ function loadStore(): Map<string, StoredEntry> {
       if (Array.isArray(raw)) {
         for (const row of raw) {
           if (row && typeof row.playerId === "string" && typeof row.name === "string" && Number.isFinite(row.timeMs)) {
+            if (!row.entryId || typeof row.entryId !== "string") row.entryId = makeEntryId();
             map.set(row.playerId, row);
           }
         }
@@ -214,6 +271,7 @@ function getTop10(callerPlayerId = "") {
     powersUsed: r.powersUsed,
     updatedAt: r.updatedAt,
     isMe: Boolean(callerPlayerId && r.playerId === callerPlayerId),
+    replayId: r.replayJson && r.entryId ? r.entryId : null,
   }));
 }
 
@@ -377,8 +435,27 @@ const server = Bun.serve({
       return jsonResp({ ok: true, top10, totalPlayers: store.size, tenthMs });
     }
 
+    if (req.method === "GET" && url.pathname === "/api/replay") {
+      const entryId = sanitizeEntryId(url.searchParams.get("id"));
+      if (!entryId) return jsonResp({ ok: false, error: "Invalid replay ID." }, 400);
+      const top10Raw = sortedEntries().slice(0, 10);
+      const idx = top10Raw.findIndex((r) => r.entryId === entryId && r.replayJson);
+      if (idx < 0) return jsonResp({ ok: false, error: "Replay not found." }, 404);
+      const row = top10Raw[idx]!;
+      try {
+        return jsonResp({
+          ok: true,
+          entry: { rank: idx + 1, name: row.name, timeMs: row.timeMs, powersUsed: row.powersUsed },
+          replay: JSON.parse(row.replayJson!),
+        });
+      } catch {
+        return jsonResp({ ok: false, error: "Replay unavailable." }, 404);
+      }
+    }
+
     if (req.method === "POST" && (url.pathname === "/api/score" || url.pathname === "/api/rename")) {
-      const readRes = await readBoundedText(req, MAX_BODY_BYTES);
+      const maxBytes = url.pathname === "/api/score" ? MAX_SCORE_BODY_BYTES : MAX_BODY_BYTES;
+      const readRes = await readBoundedText(req, maxBytes);
       if (!readRes.ok) {
         return jsonResp({ ok: false, error: readRes.status === 413 ? "Payload too large." : "Invalid request payload." }, readRes.status);
       }
@@ -425,17 +502,29 @@ const server = Bun.serve({
       }
       const rawPowers = Number(body.powersUsed);
       const powersUsed = Number.isFinite(rawPowers) ? Math.max(0, Math.min(99999, Math.trunc(rawPowers))) : 0;
+      const replayJson = sanitizeReplay(body.replay);
 
       const cur = store.get(playerId);
       let isNewBest = false;
       if (!cur) {
-        store.set(playerId, { playerId, name: check.name, timeMs: rawTime, powersUsed, createdAt: now, updatedAt: now });
+        store.set(playerId, {
+          playerId,
+          entryId: makeEntryId(),
+          name: check.name,
+          timeMs: rawTime,
+          powersUsed,
+          createdAt: now,
+          updatedAt: now,
+          replayJson,
+        });
         isNewBest = true;
       } else if (rawTime < cur.timeMs) {
+        cur.entryId = cur.entryId || makeEntryId();
         cur.name = check.name;
         cur.timeMs = rawTime;
         cur.powersUsed = powersUsed;
         cur.updatedAt = now;
+        cur.replayJson = replayJson;
         isNewBest = true;
       } else {
         cur.name = check.name;

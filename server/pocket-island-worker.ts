@@ -17,10 +17,12 @@ interface Env {
 
 interface RawTop10Row {
   playerId: string;
+  entryId: string;
   name: string;
   timeMs: number;
   powersUsed: number;
   updatedAt: number;
+  replayJson: string | null;
 }
 
 interface LeaderboardRow {
@@ -30,6 +32,7 @@ interface LeaderboardRow {
   powersUsed: number;
   updatedAt: number;
   isMe: boolean;
+  replayId: string | null;
 }
 
 interface LeaderboardCache {
@@ -42,6 +45,12 @@ const LEADERBOARD_SINGLETON = "leaderboard-v4";
 const MIN_TIME_MS = 1200; // 1.2s anti-cheat floor for 10,000 -> 0
 const MAX_TIME_MS = 3_600_000; // 1 hour ceiling
 const MAX_BODY_BYTES = 2048;
+const MAX_SCORE_BODY_BYTES = 16384; // accommodates optional compact replay log
+const MAX_REPLAY_MOVES = 600;
+const MAX_REPLAY_JSON_BYTES = 14000;
+const MAX_REPLAY_IDLE_TICKS = 900; // 30s max idle fast-forward
+const MAX_REPLAY_TICK = 108000; // 1 hour at 30 Hz
+const ALLOWED_REPLAY_POWERS = new Set([2, 3, 4, 5, 6, 7]);
 const MAX_LEADERBOARD_ROWS = 500;
 const MAX_METRICS_PLAYERS = 25000;
 const PRUNE_EVERY_N_WRITES = 200;
@@ -76,6 +85,60 @@ function sanitizePlayerId(raw: unknown): string {
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(cleaned)) return "";
   if (RESERVED_IDS.has(cleaned.toLowerCase())) return "";
   return cleaned;
+}
+
+function sanitizeEntryId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.trim().slice(0, 24);
+  if (!/^[A-Za-z0-9_-]{8,24}$/.test(cleaned)) return "";
+  return cleaned;
+}
+
+function makeEntryId(): string {
+  return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+}
+
+function sanitizeReplay(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.v !== 1) return null;
+  const rawSeed = Number(obj.seed);
+  if (!Number.isFinite(rawSeed) || !Number.isInteger(rawSeed) || rawSeed < 1 || rawSeed > 0xffffffff) {
+    return null;
+  }
+  const seed = rawSeed >>> 0;
+  const rawIdle = Number(obj.idle);
+  if (!Number.isFinite(rawIdle) || !Number.isInteger(rawIdle) || rawIdle < 0 || rawIdle > MAX_REPLAY_IDLE_TICKS) {
+    return null;
+  }
+  if (!Array.isArray(obj.moves) || obj.moves.length === 0 || obj.moves.length > MAX_REPLAY_MOVES) {
+    return null;
+  }
+  const cleanMoves: Array<[number, number, number, number, number]> = [];
+  let prevTick = 0;
+  for (const item of obj.moves) {
+    if (!Array.isArray(item) || item.length !== 5) return null;
+    const t = Number(item[0]);
+    const p = Number(item[1]);
+    const x10 = Number(item[2]);
+    const y10 = Number(item[3]);
+    const flag = Number(item[4]);
+    if (
+      !Number.isInteger(t) || t < prevTick || t > MAX_REPLAY_TICK ||
+      !Number.isInteger(p) || !ALLOWED_REPLAY_POWERS.has(p) ||
+      !Number.isInteger(x10) || x10 < 30 || x10 > 610 ||
+      !Number.isInteger(y10) || y10 < 30 || y10 > 610 ||
+      (flag !== 0 && flag !== 1) ||
+      (flag === 1 && p !== 3)
+    ) {
+      return null;
+    }
+    prevTick = t;
+    cleanMoves.push([t, p, x10, y10, flag]);
+  }
+  const json = JSON.stringify({ v: 1, seed, idle: rawIdle, moves: cleanMoves });
+  if (json.length > MAX_REPLAY_JSON_BYTES) return null;
+  return json;
 }
 
 function clampInt(raw: unknown, min: number, max: number): number {
@@ -315,6 +378,16 @@ export class PocketIslandRoom extends DurableObject<Env> {
         device TEXT NOT NULL
       );
     `);
+    // Additive migration for deterministic Top-10 replays on existing leaderboard-v4
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE leaderboard ADD COLUMN entry_id TEXT`);
+    } catch {}
+    try {
+      this.ctx.storage.sql.exec(`ALTER TABLE leaderboard ADD COLUMN replay_json TEXT`);
+    } catch {}
+    this.ctx.storage.sql.exec(
+      `CREATE INDEX IF NOT EXISTS idx_leaderboard_entry_id ON leaderboard (entry_id)`,
+    );
     this.schemaReady = true;
   }
 
@@ -324,12 +397,14 @@ export class PocketIslandRoom extends DurableObject<Env> {
     const rows = this.ctx.storage.sql
       .exec<{
         player_id: string;
+        entry_id: string | null;
         name: string;
         time_ms: number;
         powers_used: number;
         updated_at: number;
+        replay_json: string | null;
       }>(
-        `SELECT player_id, name, time_ms, powers_used, updated_at
+        `SELECT player_id, entry_id, name, time_ms, powers_used, updated_at, replay_json
          FROM leaderboard
          ORDER BY time_ms ASC, updated_at ASC
          LIMIT 10`,
@@ -337,10 +412,12 @@ export class PocketIslandRoom extends DurableObject<Env> {
       .toArray();
     const rawTop10: RawTop10Row[] = rows.map((r) => ({
       playerId: r.player_id,
+      entryId: r.entry_id || "",
       name: r.name,
       timeMs: Number(r.time_ms),
       powersUsed: Number(r.powers_used),
       updatedAt: Number(r.updated_at),
+      replayJson: typeof r.replay_json === "string" && r.replay_json.length > 0 ? r.replay_json : null,
     }));
     const countRow = this.ctx.storage.sql
       .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
@@ -365,6 +442,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
         powersUsed: r.powersUsed,
         updatedAt: r.updatedAt,
         isMe: Boolean(callerPlayerId && r.playerId === callerPlayerId),
+        replayId: r.replayJson && r.entryId ? r.entryId : null,
       })),
       totalPlayers: cache.totalPlayers,
       tenthMs: cache.tenthMs,
@@ -732,6 +810,31 @@ export class PocketIslandRoom extends DurableObject<Env> {
       return jsonResponse({ ok: true, top10, totalPlayers, tenthMs });
     }
 
+    if (request.method === "GET" && url.pathname === "/api/replay") {
+      const entryId = sanitizeEntryId(url.searchParams.get("id"));
+      if (!entryId) return jsonResponse({ ok: false, error: "Invalid replay ID." }, 400);
+      const cache = this.getLeaderboardCache();
+      const idx = cache.rawTop10.findIndex((r) => r.entryId === entryId && r.replayJson);
+      if (idx < 0) return jsonResponse({ ok: false, error: "Replay not found." }, 404);
+      const row = cache.rawTop10[idx]!;
+      let replayObj: unknown = null;
+      try {
+        replayObj = JSON.parse(row.replayJson!);
+      } catch {
+        return jsonResponse({ ok: false, error: "Replay unavailable." }, 404);
+      }
+      return jsonResponse({
+        ok: true,
+        entry: {
+          rank: idx + 1,
+          name: row.name,
+          timeMs: row.timeMs,
+          powersUsed: row.powersUsed,
+        },
+        replay: replayObj,
+      });
+    }
+
     // Global DO-side write rate limiting keyed by normalized client subnet
     const subnet = normalizeClientSubnet(
       request.headers.get("X-Client-Subnet") || request.headers.get("CF-Connecting-IP"),
@@ -760,7 +863,8 @@ export class PocketIslandRoom extends DurableObject<Env> {
       if (!checkBucketMap(this.writeBuckets, subnet, WRITE_RATE_MAX, WRITE_RATE_WINDOW_MS)) {
         return jsonResponse({ ok: false, error: "Too many requests." }, 429);
       }
-      const read = await readBoundedText(request, MAX_BODY_BYTES);
+      const limit = url.pathname === "/api/score" ? MAX_SCORE_BODY_BYTES : MAX_BODY_BYTES;
+      const read = await readBoundedText(request, limit);
       if (!read.ok) return jsonResponse({ ok: false, error: read.error }, read.status);
       let parsed: unknown;
       try {
@@ -810,9 +914,13 @@ export class PocketIslandRoom extends DurableObject<Env> {
       }
       const rawPowers = Number(body.powersUsed);
       const powersUsed = Number.isFinite(rawPowers) ? Math.max(0, Math.min(99999, Math.trunc(rawPowers))) : 0;
+      const replayJson = sanitizeReplay(body.replay);
 
       const existing = this.ctx.storage.sql
-        .exec<{ time_ms: number }>(`SELECT time_ms FROM leaderboard WHERE player_id = ?`, playerId)
+        .exec<{ time_ms: number; entry_id: string | null }>(
+          `SELECT time_ms, entry_id FROM leaderboard WHERE player_id = ?`,
+          playerId,
+        )
         .toArray();
 
       let isNewBest = false;
@@ -822,29 +930,34 @@ export class PocketIslandRoom extends DurableObject<Env> {
           return jsonResponse({ ok: false, error: "Too many new players from this network. Try again later." }, 429);
         }
         this.ctx.storage.sql.exec(
-          `INSERT INTO leaderboard (player_id, name, time_ms, powers_used, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO leaderboard (player_id, entry_id, name, time_ms, powers_used, created_at, updated_at, replay_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           playerId,
+          makeEntryId(),
           nameCheck.name,
           rawTime,
           powersUsed,
           now,
           now,
+          replayJson,
         );
         isNewBest = true;
       } else if (rawTime < Number(existing[0]!.time_ms)) {
+        const entryId = existing[0]!.entry_id || makeEntryId();
         this.ctx.storage.sql.exec(
-          `UPDATE leaderboard SET name = ?, time_ms = ?, powers_used = ?, updated_at = ?
+          `UPDATE leaderboard SET entry_id = ?, name = ?, time_ms = ?, powers_used = ?, updated_at = ?, replay_json = ?
            WHERE player_id = ?`,
+          entryId,
           nameCheck.name,
           rawTime,
           powersUsed,
           now,
+          replayJson,
           playerId,
         );
         isNewBest = true;
       } else {
-        // Keep faster personal best, still honor updated name
+        // Keep faster personal best & its replay, still honor updated name
         this.ctx.storage.sql.exec(
           `UPDATE leaderboard SET name = ? WHERE player_id = ?`,
           nameCheck.name,
@@ -909,6 +1022,18 @@ export default {
       }));
     }
 
+    if (url.pathname === "/api/replay") {
+      if (request.method !== "GET") {
+        return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+      }
+      if (!sanitizeEntryId(url.searchParams.get("id"))) {
+        return jsonResponse({ ok: false, error: "Invalid replay ID." }, 400);
+      }
+      const id = env.ISLAND_ROOM.idFromName(LEADERBOARD_SINGLETON);
+      const stub = env.ISLAND_ROOM.get(id);
+      return stub.fetch(new Request(request.url, { method: "GET" }));
+    }
+
     if (
       url.pathname === "/api/score" ||
       url.pathname === "/api/rename" ||
@@ -925,7 +1050,8 @@ export default {
         return jsonResponse({ ok: false, error: "Too many requests." }, 429);
       }
       // Stream-bound POST body at edge BEFORE forwarding into singleton DO
-      const read = await readBoundedText(request, MAX_BODY_BYTES);
+      const maxBytes = url.pathname === "/api/score" ? MAX_SCORE_BODY_BYTES : MAX_BODY_BYTES;
+      const read = await readBoundedText(request, maxBytes);
       if (!read.ok) {
         return jsonResponse({ ok: false, error: read.error }, read.status);
       }

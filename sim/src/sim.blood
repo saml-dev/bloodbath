@@ -50,6 +50,7 @@ pub const M_FEAR_Y100: u64 = 27
 pub const M_COMBO_EVENT: u64 = 28  // packed: (seq << 8) | combo_id (1..7)
 pub const M_COMBO_X100: u64 = 29   // combo epicenter X * 100
 pub const M_COMBO_Y100: u64 = 30   // combo epicenter Y * 100
+pub const M_VOLCANO_SPENT: u64 = 31 // 1 once the volcano has erupted this run (resets on PWR_RESET)
 
 // Tornado elemental infusion types (packed in bits 9..11 of each vortex slot's timer u32)
 pub const VELEM_WIND: u32 = 0u32
@@ -180,6 +181,9 @@ priv fn infuse_nearby_vortices(mut meta: [u32], px: f32, py: f32, elem: u32, rad
 @overflow(wrap)
 @inline
 priv fn trigger_volcano_eruption(mut meta: [u32], mut grid: [f32], mut agents: [f32], n: u64) {
+    // One massive volcano eruption per run — spent until the island is reset.
+    if meta[M_VOLCANO_SPENT] != 0u32 { return }
+    meta[M_VOLCANO_SPENT] = 1u32
     // Ignite the central volcano caldera & blast nearby islanders sky-high!
     for gy in 25..40u64 {
         for gx in 25..40u64 {
@@ -278,13 +282,12 @@ pub fn init_world(
     }
 
     let prev_gen = meta[M_RESET_COUNT]
-    let prev_tick = if prev_gen > 0u32 { meta[M_TICK] } else { 0u32 }
     for i in 0..META_LEN {
         meta[i] = 0u32
     }
 
     let s: u32 = if seed == 0u32 { 0x51a7_c0deu32 } else { seed }
-    meta[M_TICK] = prev_tick
+    meta[M_TICK] = 0u32
     meta[M_AGENTS] = num_agents
     meta[M_RESET_COUNT] = prev_gen + 1u32
     let rng = s

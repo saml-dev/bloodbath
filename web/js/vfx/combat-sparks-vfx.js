@@ -295,6 +295,7 @@ export function createCombatSparksVfx(gl) {
     sampleSim() {},
     update() {},
     render() {},
+    reset() {},
     dispose() {},
   };
   if (!gl) return noop;
@@ -867,6 +868,22 @@ export function createCombatSparksVfx(gl) {
     if (prevCull) gl.enable(gl.CULL_FACE);
   }
 
+  function reset(agentsFloat, numAgents) {
+    life.fill(0.0);
+    activeCount = 0;
+    clashCooldown = 0.0;
+    prevState.fill(0);
+    prevAlive.fill(0);
+    if (agentsFloat && numAgents > 0) {
+      const count = Math.min(numAgents, MAX_TRACKED_AGENTS);
+      for (let i = 0; i < count; i++) {
+        const base = i * AGENT_STRIDE;
+        prevAlive[i] = agentsFloat[base + A_ALIVE] > 0.5 ? 1 : 0;
+        prevState[i] = agentsFloat[base + A_STATE] | 0;
+      }
+    }
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
@@ -880,6 +897,7 @@ export function createCombatSparksVfx(gl) {
     sampleSim,
     update,
     render,
+    reset,
     dispose,
   };
 }

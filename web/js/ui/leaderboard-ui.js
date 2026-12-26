@@ -145,7 +145,7 @@ function medalForRank(rank) {
   return `#${rank}`;
 }
 
-export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
+export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchReplay } = {}) {
   const profile = loadProfile();
   let cachedBoard = { top10: [], totalPlayers: 0, tenthMs: null };
 
@@ -158,8 +158,10 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
   const card = overlay.querySelector('.pb-modal-card');
 
   let openMode = null; // null | 'board' | 'complete'
+  let replayFetchSeq = 0;
 
   function close() {
+    replayFetchSeq += 1;
     openMode = null;
     overlay.classList.remove('is-open', 'is-top10');
     overlay.setAttribute('aria-hidden', 'true');
@@ -171,6 +173,32 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && openMode === 'board') close();
+  });
+
+  // Delegated click handler for Replay buttons on any rendered Top-10 list
+  card.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button.pb-lb-replay[data-replay-id]');
+    if (!btn || btn.disabled) return;
+    const replayId = btn.dataset.replayId;
+    if (!replayId || typeof onWatchReplay !== 'function') return;
+    const seq = ++replayFetchSeq;
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '…';
+    try {
+      const resp = await fetch(`/api/replay?id=${encodeURIComponent(replayId)}`, { cache: 'no-store' });
+      const data = await resp.json();
+      if (seq !== replayFetchSeq || openMode === null) return;
+      if (resp.ok && data?.ok && data.replay) {
+        close();
+        onWatchReplay(data.entry, data.replay);
+        return;
+      }
+    } catch {}
+    if (seq === replayFetchSeq && btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
   });
 
   async function fetchLeaderboard() {
@@ -203,16 +231,18 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
     return rank;
   }
 
-  async function submitScore(name, timeMs, powersUsed) {
+  async function submitScore(name, timeMs, powersUsed, replay = null) {
+    const payload = {
+      playerId: profile.playerId,
+      name,
+      timeMs: Math.round(timeMs),
+      powersUsed: Math.round(powersUsed || 0),
+    };
+    if (replay) payload.replay = replay;
     const resp = await fetch('/api/score', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        playerId: profile.playerId,
-        name,
-        timeMs: Math.round(timeMs),
-        powersUsed: Math.round(powersUsed || 0),
-      }),
+      body: JSON.stringify(payload),
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
@@ -239,17 +269,22 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
       const rankNum = Math.max(1, Math.trunc(Number(row.rank) || 1));
       const isMe = Boolean(row.isMe);
       const topClass = rankNum === 1 ? ' is-rank-1' : (rankNum <= 3 ? ' is-podium' : '');
+      const replayBtn = row.replayId && typeof onWatchReplay === 'function'
+        ? `<button class="pb-lb-replay" type="button" data-replay-id="${escapeHtml(row.replayId)}" title="Watch replay" aria-label="Watch #${rankNum} replay">▶</button>`
+        : `<span class="pb-lb-replay-gap" aria-hidden="true"></span>`;
       return `
         <div class="pb-lb-row${isMe ? ' is-me' : ''}${topClass}">
           <span class="pb-lb-rank">${medalForRank(rankNum)}</span>
           <span class="pb-lb-name">${escapeHtml(row.name)}${isMe ? ' <em class="pb-you">YOU</em>' : ''}</span>
           <span class="pb-lb-time">${formatRunTime(row.timeMs)}</span>
+          ${replayBtn}
         </div>
       `;
     }).join('');
   }
 
   async function openLeaderboard() {
+    replayFetchSeq += 1;
     openMode = 'board';
     overlay.classList.remove('is-top10');
     overlay.classList.add('is-open');
@@ -351,7 +386,8 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
    * Called the instant the player clears 10,000 -> 0!
    * First-time finishers get the filtered name entry prompt; returning players auto-submit!
    */
-  async function handleRunComplete(timeMs, powersUsed) {
+  async function handleRunComplete(timeMs, powersUsed, replay = null) {
+    replayFetchSeq += 1;
     await fetchLeaderboard();
     const projectedRank = estimateProjectedRank(timeMs);
     const projectedTop10 = projectedRank <= 10;
@@ -414,7 +450,7 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
         submitBtn.disabled = true;
         submitBtn.textContent = 'Saving…';
         try {
-          const res = await submitScore(check.name, timeMs, powersUsed);
+          const res = await submitScore(check.name, timeMs, powersUsed, replay);
           if (!res.ok) {
             errEl.textContent = res.error;
             submitBtn.disabled = false;
@@ -447,7 +483,7 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate } = {}) {
     `;
 
     try {
-      const res = await submitScore(profile.name, timeMs, powersUsed);
+      const res = await submitScore(profile.name, timeMs, powersUsed, replay);
       if (res.ok) {
         if (res.isTop10 && !projectedTop10 && typeof onTop10Celebrate === 'function') {
           onTop10Celebrate(res.runRank);

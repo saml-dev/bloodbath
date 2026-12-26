@@ -38,13 +38,13 @@ import { createLightningVfx } from './vfx/lightning-vfx.js?v=30';
 import { createFreezeVfx } from './vfx/freeze-vfx.js';
 import { createFirestormVfx } from './vfx/firestorm-vfx.js';
 import { createReinforceVfx } from './vfx/reinforce-vfx.js';
-import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=40';
+import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=52';
 import { createTargetReticle } from './vfx/target-reticle.js';
 
 import { createBattleAudio } from './audio/battle-audio.js?v=46';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=27';
-import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=49';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=52';
 
 const NUM_AGENTS = 10000;
 const POWER_RADIUS = {
@@ -117,8 +117,9 @@ async function main() {
   if (!gl) return;
 
   // 1. Load Blood WebAssembly Engine (Full 10,000 Islanders!)
-  const sim = await loadBattleWasm('./civ.wasm?v=44');
-  sim.init(7331);
+  const sim = await loadBattleWasm('./civ.wasm?v=51');
+  let currentRunSeed = 7331;
+  sim.init(currentRunSeed);
 
   // 2. Build Handcrafted Procedural Low-Poly 3D Models
   const models = {
@@ -186,8 +187,24 @@ async function main() {
   let runStartMs = 0;
   let runFinalMs = 0;
   let runPowersUsed = 0;
+  let runStartTick = 0;
+  let runIdleTicks = 0;
+  let runReplayMoves = [];
+  let runReplayOverflowed = false;
+  let replayState = null; // active Top-10 replay playback state
   let localResetSeq = 0;
   const volcanoVolleys = [];
+  const MAX_RECORDED_MOVES = 600;
+  const MAX_REPLAY_IDLE_TICKS = 900;
+  const SKY_LEAD_TICKS = 8;
+  const VOLCANO_LEAD_TICKS = 26;
+  const MAX_VORTICES = 128;
+  const VORTEX_META_BASE = 32;
+  const MAX_PARTIES = 32;
+  const PARTY_META_BASE = 416;
+  const vortexSmoothArr = new Float32Array(MAX_VORTICES);
+  const vortexElemArr = new Uint8Array(MAX_VORTICES);
+  let lastPropSyncTick = 0;
   let runTelemetryFlushed = false;
   let runBaseDrowned = 0;
   let runBaseBurned = 0;
@@ -249,6 +266,10 @@ async function main() {
     runStartMs = 0;
     runFinalMs = 0;
     runPowersUsed = 0;
+    runStartTick = 0;
+    runIdleTicks = 0;
+    runReplayMoves = [];
+    runReplayOverflowed = false;
     resetTelemetryCounters();
     celebrationFx.stop();
     if (timerEl) {
@@ -258,11 +279,16 @@ async function main() {
   }
 
   function startRunIfNeeded(powerId) {
-    if (powerId === 8) return;
+    if (powerId === 8 || replayState) return;
     if (runState === 'ready') {
       runState = 'running';
       runStartMs = performance.now();
       runPowersUsed = 0;
+      const curTick = sim.views().meta[0] >>> 0;
+      runStartTick = curTick;
+      runIdleTicks = curTick;
+      runReplayMoves = [];
+      runReplayOverflowed = false;
       resetTelemetryCounters();
       if (timerEl) {
         timerEl.classList.remove('is-done');
@@ -274,6 +300,17 @@ async function main() {
       const pk = POWER_METRIC_KEY[powerId];
       if (pk) runPowerCounts[pk] += 1;
     }
+  }
+
+  function buildReplayPayload() {
+    if (runReplayOverflowed || runReplayMoves.length === 0 || runReplayMoves.length > MAX_RECORDED_MOVES) return null;
+    if (runIdleTicks < 0 || runIdleTicks > MAX_REPLAY_IDLE_TICKS) return null;
+    return {
+      v: 1,
+      seed: currentRunSeed >>> 0,
+      idle: runIdleTicks,
+      moves: runReplayMoves,
+    };
   }
 
   function worldCoordsForGrid(gx, gy, sampleOffset = 0) {
@@ -294,8 +331,154 @@ async function main() {
     });
   }
 
+  const dockHostEl = document.getElementById('power-dock-host');
+  const replayBarEl = document.createElement('div');
+  replayBarEl.className = 'pb-replay-bar';
+  replayBarEl.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(replayBarEl);
+
+  function renderReplayBar() {
+    if (!replayState) {
+      replayBarEl.classList.remove('is-open');
+      replayBarEl.setAttribute('aria-hidden', 'true');
+      dockHostEl?.classList.remove('is-hidden-for-replay');
+      return;
+    }
+    dockHostEl?.classList.add('is-hidden-for-replay');
+    replayBarEl.classList.add('is-open');
+    replayBarEl.setAttribute('aria-hidden', 'false');
+    const safeName = String(replayState.name || 'Runner')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    const statusLabel = replayState.done
+      ? 'FINISHED'
+      : (replayState.warmingTicksLeft > 0 ? 'LOADING' : 'REPLAY');
+    replayBarEl.innerHTML = `
+      <span class="pb-replay-pill${replayState.done ? ' is-done' : ''}"><span class="pb-replay-dot"></span>${statusLabel}</span>
+      <span class="pb-replay-meta"><strong>#${replayState.rank} ${safeName}</strong> · ${formatRunTime(replayState.timeMs)}</span>
+      <div class="pb-replay-actions">
+        <button class="pb-replay-btn" type="button" data-action="speed" title="Toggle speed">${replayState.speed}×</button>
+        <button class="pb-replay-btn" type="button" data-action="restart" title="Watch again">↻</button>
+        <button class="pb-replay-btn pb-replay-exit" type="button" data-action="exit">Exit</button>
+      </div>
+    `;
+  }
+
+  function finishReplayWarmup() {
+    if (!replayState) return;
+    const { meta, grid, agents } = sim.views();
+    replayState.startTick = meta[0] >>> 0;
+    lastResetGen = meta[16];
+    lastComboSeq = meta[28] >>> 8;
+    lastPropSyncTick = meta[0] >>> 0;
+    vortexSmoothArr.fill(0);
+    terrain.updateTextures(grid);
+    props.syncFromGrid(grid, meta[0]);
+    islanders.syncAgents(agents, NUM_AGENTS);
+    popSparks.reset(agents, NUM_AGENTS);
+    terrainDirty = false;
+    propsDirty = false;
+    accLocal = 0;
+    renderReplayBar();
+  }
+
+  function stepReplayWarmup(budgetMs = 10) {
+    if (!replayState || replayState.warmingTicksLeft <= 0) return;
+    const deadline = performance.now() + budgetMs;
+    while (replayState.warmingTicksLeft > 0) {
+      sim.step();
+      replayState.warmingTicksLeft -= 1;
+      if (performance.now() >= deadline) break;
+    }
+    if (replayState.warmingTicksLeft <= 0) {
+      finishReplayWarmup();
+    }
+  }
+
+  replayBarEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn || !replayState) return;
+    const act = btn.dataset.action;
+    if (act === 'speed') {
+      replayState.speed = replayState.speed === 1 ? 2 : 1;
+      renderReplayBar();
+    } else if (act === 'restart') {
+      startReplay(replayState.entry, replayState.replay, replayState.speed);
+    } else if (act === 'exit') {
+      exitReplay();
+    }
+  });
+
+  function startReplay(entry, replay, speed = 1) {
+    if (!replay || !Array.isArray(replay.moves) || replay.moves.length === 0) return;
+    localResetSeq += 1;
+    volcanoVolleys.length = 0;
+    meteorVfx.reset();
+    vortexSmoothArr.fill(0);
+    clearWorldKillPoppers();
+    celebrationFx.stop();
+    if (runState === 'running' && runPowersUsed > 0 && !replayState) {
+      flushRunTelemetry(false, true);
+    }
+    resetRunState();
+    terrain.clearBlood();
+
+    const seed = (Number(replay.seed) >>> 0) || 1;
+    const idle = Math.max(0, Math.min(MAX_REPLAY_IDLE_TICKS, Math.trunc(Number(replay.idle) || 0)));
+    sim.init(seed);
+    const { meta, grid, agents } = sim.views();
+    lastResetGen = meta[16];
+    lastComboSeq = meta[28] >>> 8;
+    lastPropSyncTick = 0;
+    terrain.updateTextures(grid);
+    props.syncFromGrid(grid, 0);
+    islanders.syncAgents(agents, NUM_AGENTS);
+    popSparks.reset(agents, NUM_AGENTS);
+    terrainDirty = false;
+    propsDirty = false;
+    accLocal = 0;
+    hoverHit = null;
+
+    replayState = {
+      entry,
+      replay,
+      rank: Math.max(1, Math.trunc(Number(entry?.rank) || 1)),
+      name: String(entry?.name || 'Runner'),
+      timeMs: Math.max(0, Number(entry?.timeMs) || 0),
+      moves: replay.moves,
+      execIdx: 0,
+      visualSpawned: new Uint8Array(replay.moves.length),
+      volcanoFirstShown: false,
+      startTick: 0,
+      warmingTicksLeft: idle,
+      speed: speed === 2 ? 2 : 1,
+      done: false,
+    };
+
+    if (timerEl) {
+      timerEl.classList.remove('is-done');
+      timerEl.classList.add('is-running');
+      timerEl.textContent = '0.00s';
+    }
+    if (idle > 0) {
+      stepReplayWarmup(10);
+      if (replayState && replayState.warmingTicksLeft > 0) renderReplayBar();
+    } else {
+      finishReplayWarmup();
+    }
+  }
+
+  function exitReplay() {
+    if (!replayState) return;
+    replayState = null;
+    renderReplayBar();
+    resetIslandRun();
+  }
+
   const leaderboard = createLeaderboardUI({
     onPlayAgain: () => resetIslandRun(),
+    onWatchReplay: (entry, replay) => startReplay(entry, replay, 1),
     onTop10Celebrate: () => {
       celebrationFx.launchTop10();
       fire3DCelebrationBeams();
@@ -595,8 +778,20 @@ async function main() {
   function updateHud(meta, stepMs, fps, now) {
     const alive = meta[3] >>> 0;
     if (aliveEl) aliveEl.textContent = alive.toLocaleString('en-US');
-    if (timerEl && runState === 'running') {
-      timerEl.textContent = formatRunTime(now - runStartMs);
+    if (timerEl) {
+      if (replayState) {
+        if (replayState.done) {
+          timerEl.textContent = formatRunTime(replayState.timeMs);
+        } else if (replayState.warmingTicksLeft > 0) {
+          timerEl.textContent = '0.00s';
+        } else {
+          const relTicks = Math.max(0, (meta[0] >>> 0) - replayState.startTick);
+          const ms = Math.min(replayState.timeMs || Infinity, Math.round((relTicks / 30) * 1000));
+          timerEl.textContent = formatRunTime(ms);
+        }
+      } else if (runState === 'running') {
+        timerEl.textContent = formatRunTime(now - runStartMs);
+      }
     }
     if (techStats) {
       techStats.textContent = `${alive.toLocaleString('en-US')} · ${stepMs.toFixed(2)}ms · ${Math.round(fps)}fps · 13KB`;
@@ -626,14 +821,26 @@ async function main() {
   window.addEventListener('resize', resize);
   resize();
 
-  function firePowerVisualsAndSim(powerId, arg, gx, gy, pulseDock = true) {
-    const { wx, wy, wz } = worldCoordsForGrid(gx, gy);
+  function firePowerVisualsAndSim(powerId, arg, gx, gy, pulseDock = true, isVolcanoBomb = false, isReplay = false) {
+    const qx10 = Math.max(30, Math.min(610, Math.round(gx * 10)));
+    const qy10 = Math.max(30, Math.min(610, Math.round(gy * 10)));
+    const qx = qx10 / 10;
+    const qy = qy10 / 10;
+    const { wx, wy, wz } = worldCoordsForGrid(qx, qy);
 
     const preMeta = sim.views().meta;
+    if (!isReplay && runState === 'running' && powerId >= 2 && powerId <= 7) {
+      if (runReplayMoves.length < MAX_RECORDED_MOVES) {
+        const relTick = Math.max(0, (preMeta[0] >>> 0) - runStartTick);
+        runReplayMoves.push([relTick, powerId, qx10, qy10, isVolcanoBomb ? 1 : 0]);
+      } else {
+        runReplayOverflowed = true;
+      }
+    }
     const preDirect = preMeta[15] >>> 0;
     const preDrowned = preMeta[13] >>> 0;
     const preBurned = preMeta[14] >>> 0;
-    sim.power(powerId, arg, gx, gy);
+    sim.power(powerId, arg, qx, qy);
     terrainDirty = true;
     if (powerId === 3 || powerId === 6 || powerId === 8) propsDirty = true;
 
@@ -642,9 +849,9 @@ async function main() {
       const postDirect = postMeta[15] >>> 0;
       const initialKills = postDirect >= preDirect ? (postDirect - preDirect) : 0;
       if (powerId === 3 && initialKills > 0) {
-        terrain.addBloodBlast(gx, gy, initialKills);
+        terrain.addBloodBlast(qx, qy, initialKills);
       }
-      spawnWorldKillPopper(powerId, wx, wy, wz, gx, gy, initialKills, preDrowned, preBurned, postMeta[16], postMeta);
+      spawnWorldKillPopper(powerId, wx, wy, wz, qx, qy, initialKills, preDrowned, preBurned, postMeta[16], postMeta);
     } else if (powerId === 8) {
       clearWorldKillPoppers();
       resetRunState();
@@ -674,20 +881,23 @@ async function main() {
   }
 
   function triggerPower(powerId, gx, gy) {
+    if (replayState) return;
     if (powerId !== 8 && (gx < 3 || gx > 61 || gy < 3 || gy > 61)) return;
+    const qx = Math.round(gx * 10) / 10;
+    const qy = Math.round(gy * 10) / 10;
     startRunIfNeeded(powerId);
 
     if (powerId === 3) {
-      const { wx, wy, wz } = worldCoordsForGrid(gx, gy);
+      const { wx, wy, wz } = worldCoordsForGrid(qx, qy);
       const spawnSeq = localResetSeq;
       audio.playMeteorLaunch();
       powerDock.pulseButton(3);
       meteorVfx.spawn(wx, wy, wz, 0.28, () => {
-        if (spawnSeq !== localResetSeq) return;
-        firePowerVisualsAndSim(3, 0, gx, gy);
+        if (spawnSeq !== localResetSeq || runState !== 'running' || replayState) return;
+        firePowerVisualsAndSim(3, 0, qx, qy, true, false, false);
       });
     } else {
-      firePowerVisualsAndSim(powerId, 0, gx, gy);
+      firePowerVisualsAndSim(powerId, 0, qx, qy, true, false, false);
     }
   }
 
@@ -695,12 +905,30 @@ async function main() {
     localResetSeq += 1;
     volcanoVolleys.length = 0;
     meteorVfx.reset();
+    vortexSmoothArr.fill(0);
+    if (replayState) {
+      replayState = null;
+      renderReplayBar();
+    }
     if (runState === 'running' && runPowersUsed > 0) {
       flushRunTelemetry(false, true);
     }
+    clearWorldKillPoppers();
+    resetRunState();
     terrain.clearBlood();
-    firePowerVisualsAndSim(8, 0, 32, 32);
-    islanders.syncAgents(sim.views().agents, NUM_AGENTS);
+    currentRunSeed = ((Math.random() * 0xffff_fffe) >>> 0) + 1;
+    sim.init(currentRunSeed);
+    const { meta, grid, agents } = sim.views();
+    lastResetGen = meta[16];
+    lastComboSeq = 0;
+    lastPropSyncTick = 0;
+    terrain.updateTextures(grid);
+    props.syncFromGrid(grid, 0);
+    islanders.syncAgents(agents, NUM_AGENTS);
+    popSparks.reset(agents, NUM_AGENTS);
+    terrainDirty = false;
+    propsDirty = false;
+    audio.playReset();
   }
 
   window.addEventListener('pagehide', (e) => {
@@ -713,7 +941,7 @@ async function main() {
   // 6. Camera + Buttons + Tactile Vector Toy Dock
   const camera = createCamera3D(glCanvas, {
     onTap: (cx, cy) => {
-      if (leaderboard.isOpen()) return;
+      if (leaderboard.isOpen() || replayState) return;
       if (activePower === 0 || !lastMatrices) return;
       const rect = glCanvas.getBoundingClientRect();
       const hit = raycastIsland(
@@ -727,7 +955,7 @@ async function main() {
       if (hit) triggerPower(activePower, hit.gx, hit.gy);
     },
     onHover: (cx, cy) => {
-      if (cx == null || cy == null || activePower === 0 || !lastMatrices || leaderboard.isOpen()) {
+      if (cx == null || cy == null || activePower === 0 || !lastMatrices || leaderboard.isOpen() || replayState) {
         hoverHit = null;
         return;
       }
@@ -786,13 +1014,6 @@ async function main() {
   let fpsEma = 60;
   let frameNum = 0;
   let accLocal = 0;
-  let lastPropSyncTick = 0;
-  const MAX_VORTICES = 128;
-  const VORTEX_META_BASE = 32;
-  const MAX_PARTIES = 32;
-  const PARTY_META_BASE = 416;
-  const vortexSmoothArr = new Float32Array(MAX_VORTICES);
-  const vortexElemArr = new Uint8Array(MAX_VORTICES);
   const stormZapSlots = [];
   const blizzSlots = [];
   const activeParties = [];
@@ -821,8 +1042,8 @@ async function main() {
       const spawnSeq = localResetSeq;
       audio.playMeteorLaunch();
       meteorVfx.spawn(target.wx, target.wy, target.wz, 0.83 + Math.random() * 0.11, () => {
-        if (spawnSeq !== localResetSeq || runState !== 'running') return;
-        firePowerVisualsAndSim(3, 0, tx, ty, false);
+        if (spawnSeq !== localResetSeq || runState !== 'running' || replayState) return;
+        firePowerVisualsAndSim(3, 0, tx, ty, false, true, false);
       }, origin, volley.first);
       volley.first = false;
       volley.delay += 0.12 + Math.random() * 0.06;
@@ -848,7 +1069,7 @@ async function main() {
     } else if (comboId === 4) {
       audio.playVolcanoEruption();
       terrainDirty = true;
-      if (runState === 'running') {
+      if (runState === 'running' && !replayState) {
         const targets = volcanoTargets(sim.views().grid);
         if (targets.length) volcanoVolleys.push({ targets, delay: 0, first: true });
       }
@@ -877,6 +1098,46 @@ async function main() {
     }
   }
 
+  function dispatchReplayMovesAtCurrentTick() {
+    if (!replayState || replayState.done) return;
+    const moves = replayState.moves;
+    const curTick = sim.views().meta[0] >>> 0;
+    const relTick = Math.max(0, curTick - replayState.startTick);
+
+    // 1. Spawn visual-only lead-in sky meteors & volcano bombs ahead of their impact tick
+    for (let j = replayState.execIdx; j < moves.length; j++) {
+      const m = moves[j];
+      const mt = m[0];
+      if (mt > relTick + VOLCANO_LEAD_TICKS) break;
+      if (m[1] !== 3 || replayState.visualSpawned[j]) continue;
+      const isVolcano = m[4] === 1;
+      const lead = isVolcano ? VOLCANO_LEAD_TICKS : SKY_LEAD_TICKS;
+      if (relTick >= mt - lead) {
+        replayState.visualSpawned[j] = 1;
+        const gx = m[2] / 10;
+        const gy = m[3] / 10;
+        const flightSec = Math.max(0.05, (mt - relTick) / 30);
+        audio.playMeteorLaunch();
+        if (isVolcano) {
+          const target = worldCoordsForGrid(gx, gy, TERRAIN_TEXEL_OFFSET);
+          const origin = worldCoordsForGrid(32, 32, TERRAIN_TEXEL_OFFSET);
+          const first = !replayState.volcanoFirstShown;
+          replayState.volcanoFirstShown = true;
+          meteorVfx.spawn(target.wx, target.wy, target.wz, flightSec, () => {}, origin, first);
+        } else {
+          const target = worldCoordsForGrid(gx, gy);
+          meteorVfx.spawn(target.wx, target.wy, target.wz, flightSec, () => {});
+        }
+      }
+    }
+
+    // 2. Execute exact recorded sim impacts at this exact tick (right before sim.step)
+    while (replayState.execIdx < moves.length && moves[replayState.execIdx][0] <= relTick) {
+      const m = moves[replayState.execIdx++];
+      firePowerVisualsAndSim(m[1], 0, m[2] / 10, m[3] / 10, false, m[4] === 1, true);
+    }
+  }
+
   function frame(ts) {
     const rawDtMs = Math.max(0.5, ts - lastTs);
     if (frameNum > 4 && rawDtMs < 200) {
@@ -890,13 +1151,46 @@ async function main() {
     const timeSec = ts * 0.001;
     frameNum += 1;
 
+    const isReplayWarming = Boolean(replayState && replayState.warmingTicksLeft > 0);
+    if (isReplayWarming) {
+      stepReplayWarmup(10);
+    }
+
+    const simSpeed = replayState && !replayState.done && replayState.warmingTicksLeft <= 0 ? replayState.speed : 1;
     let stepped = false;
-    accLocal += dt * 30;
-    let steps = Math.min(2, Math.floor(accLocal));
-    accLocal -= steps;
-    while (steps-- > 0) {
-      sim.step();
-      stepped = true;
+    if (!replayState || replayState.warmingTicksLeft <= 0) {
+      accLocal += dt * 30 * simSpeed;
+      let steps = Math.min(replayState ? 4 : 2, Math.floor(accLocal));
+      accLocal -= steps;
+      while (steps-- > 0) {
+        if (replayState && !replayState.done) {
+          dispatchReplayMovesAtCurrentTick();
+        }
+        sim.step();
+        stepped = true;
+        if (replayState && !replayState.done) {
+          const mNow = sim.views().meta;
+          const cRaw = mNow[28] >>> 0;
+          const cSeq = cRaw >>> 8;
+          if (cSeq !== lastComboSeq) {
+            lastComboSeq = cSeq;
+            const cId = cRaw & 0xff;
+            if (cId > 0) triggerComboCelebration(cId, mNow[29] * 0.01, mNow[30] * 0.01);
+          }
+          if ((mNow[3] >>> 0) === 0) {
+            replayState.done = true;
+            if (timerEl) {
+              timerEl.textContent = formatRunTime(replayState.timeMs);
+              timerEl.classList.remove('is-running');
+              timerEl.classList.add('is-done');
+            }
+            celebrationFx.launchClear();
+            audio.playVictory();
+            renderReplayBar();
+            break;
+          }
+        }
+      }
     }
     const subTick = Math.max(0, Math.min(1, accLocal));
 
@@ -924,16 +1218,17 @@ async function main() {
     }
 
     // Detect 10,000 -> 0 Speedrun Completion!
-    if (runState === 'running' && alive === 0) {
+    if (!replayState && runState === 'running' && alive === 0) {
       runState = 'done';
       runFinalMs = Math.max(1200, Math.round(performance.now() - runStartMs));
+      const replayPayload = buildReplayPayload();
       flushRunTelemetry(true, false);
       if (timerEl) {
         timerEl.textContent = formatRunTime(runFinalMs);
         timerEl.classList.remove('is-running');
         timerEl.classList.add('is-done');
       }
-      leaderboard.handleRunComplete(runFinalMs, runPowersUsed).then((res) => {
+      leaderboard.handleRunComplete(runFinalMs, runPowersUsed, replayPayload).then((res) => {
         if (!res?.projectedTop10) {
           celebrationFx.launchClear();
           audio.playVictory();
@@ -946,17 +1241,21 @@ async function main() {
     lastFewSmooth += (targetLastFew - lastFewSmooth) * Math.min(1, dt * 6);
 
     updateVolcanoVolleys(dt);
-    meteorVfx.update(dt);
-    lightningVfx.update(dt);
-    freezeVfx.update(dt);
-    spawnBeamVfx.update(dt);
+    for (let v = 0; v < simSpeed; v++) {
+      meteorVfx.update(dt);
+      lightningVfx.update(dt);
+      freezeVfx.update(dt);
+      spawnBeamVfx.update(dt);
+    }
     if (stepped) {
       popSparks.sampleSim(agents, NUM_AGENTS, grid, (ax, ay) => {
         terrain.addBloodSplat(ax, ay, 14);
       });
       islanders.syncAgents(agents, NUM_AGENTS);
     }
-    popSparks.update(dt);
+    for (let v = 0; v < simSpeed; v++) {
+      popSparks.update(dt);
+    }
 
     // Sync active Tiki Party Bonfires + Electric Tiki Rave spectacle
     activeParties.length = 0;
