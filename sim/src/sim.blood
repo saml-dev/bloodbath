@@ -593,11 +593,11 @@ pub fn apply_power(
                     let inv = 1.0f32 / dist
                     let prox = clamp_f(1.0f32 - dist / 8.85f32, 0.0f32, 1.0f32)
                     let tag = agents[ab + A_TAG]
-                    let spd = (0.56f32 + prox * 0.42f32) * (0.88f32 + tag * 0.28f32)
+                    let spd = (0.35f32 + prox * 0.32f32) * (0.88f32 + tag * 0.28f32)
                     agents[ab + A_VX] = dx * inv * spd
                     agents[ab + A_VY] = dy * inv * spd
                     agents[ab + A_STATE] = ST_AIRBORNE
-                    agents[ab + A_ALIVE] = 1.0f32 + 0.15f32
+                    agents[ab + A_ALIVE] = 1.0f32 + 0.13f32
                 }
             }
             meta[M_ZAPPED] = meta[M_ZAPPED] + zaps
@@ -651,16 +651,16 @@ pub fn apply_power(
                 agents[ab + A_STATE] = ST_JUST_POPPED
                 pops += 1u32
                 if is_ice { shatters += 1u32 }
-            } else if d2 < 210.0f32 {
+            } else if d2 < 105.0f32 {
                 let dist = std.f32.sqrt(d2 + 0.1f32)
                 let inv = 1.0f32 / dist
-                let prox = clamp_f(1.0f32 - dist / 14.5f32, 0.0f32, 1.0f32)
+                let prox = clamp_f(1.0f32 - dist / 10.25f32, 0.0f32, 1.0f32)
                 let tag = agents[ab + A_TAG]
-                let spd = (0.58f32 + prox * 0.54f32) * (0.86f32 + tag * 0.30f32)
+                let spd = (0.36f32 + prox * 0.38f32) * (0.86f32 + tag * 0.30f32)
                 agents[ab + A_VX] = dx * inv * spd
                 agents[ab + A_VY] = dy * inv * spd
                 agents[ab + A_STATE] = ST_AIRBORNE
-                agents[ab + A_ALIVE] = 1.0f32 + 0.20f32
+                agents[ab + A_ALIVE] = 1.0f32 + 0.14f32
             }
         }
         meta[M_ZAPPED] = meta[M_ZAPPED] + pops

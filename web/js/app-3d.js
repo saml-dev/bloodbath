@@ -129,7 +129,7 @@ async function main() {
 
   // 1. Load Blood WebAssembly Engine + Initial Signed Run Token in Parallel (0ms added latency!)
   const [sim, initialToken] = await Promise.all([
-    loadBattleWasm('./civ.wasm?v=51'),
+    loadBattleWasm('./civ.wasm?v=59'),
     fetchRunToken(),
   ]);
   let currentRunToken = initialToken;
