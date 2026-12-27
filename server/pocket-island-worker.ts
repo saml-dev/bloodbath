@@ -70,8 +70,8 @@ const MIN_TIME_MS = 1200; // 1.2s anti-cheat floor for 10,000 -> 0
 const MAX_TIME_MS = 3_600_000; // 1 hour ceiling
 const MAX_BODY_BYTES = 2048;
 const MAX_SCORE_BODY_BYTES = 18432; // accommodates compact replay log + signed run token
-const MAX_LEADERBOARD_ROWS = 100_000; // keep all scores; 100k rows ~10MB inside 5GB SQLite
-const MAX_STORED_REPLAYS = 2000; // keep full replay logs for top 2,000 runs
+const MAX_LEADERBOARD_ROWS = 1_000_000; // keep all scores & replays (1M rows ~1.5GB inside 5GB SQLite)
+const RANK_BUCKET_MS = 250; // 250ms histogram buckets for O(1) exact rank queries at 50k+ rows
 const MAX_METRICS_PLAYERS = 25000;
 const PRUNE_EVERY_N_WRITES = 200;
 
@@ -291,6 +291,8 @@ async function readBoundedText(
 export class PocketIslandRoom extends DurableObject<Env> {
   private schemaReady = false;
   private lbCache: LeaderboardCache | null = null;
+  private bucketCounts: Map<number, number> | null = null;
+  private totalPlayersCount = 0;
   private telemetryWrites = 0;
   private nonceWrites = 0;
   private readonly writeBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -403,8 +405,83 @@ export class PocketIslandRoom extends DurableObject<Env> {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_used_nonces_exp ON used_nonces (expires_at ASC);
+
+      CREATE TABLE IF NOT EXISTS leaderboard_buckets (
+        bucket INTEGER PRIMARY KEY,
+        cnt INTEGER NOT NULL
+      );
     `);
     this.schemaReady = true;
+    this.ensureBuckets();
+  }
+
+  private ensureBuckets(): Map<number, number> {
+    if (this.bucketCounts) return this.bucketCounts;
+    if (!this.schemaReady) this.ensureSchema();
+    if (this.bucketCounts) return this.bucketCounts;
+    let rows = this.ctx.storage.sql
+      .exec<{ bucket: number; cnt: number }>(`SELECT bucket, cnt FROM leaderboard_buckets`)
+      .toArray();
+    if (rows.length === 0) {
+      const anyRow = this.ctx.storage.sql
+        .exec<{ player_id: string }>(`SELECT player_id FROM leaderboard LIMIT 1`)
+        .toArray();
+      if (anyRow.length > 0) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO leaderboard_buckets (bucket, cnt)
+           SELECT CAST(time_ms / ${RANK_BUCKET_MS} AS INTEGER), COUNT(*)
+           FROM leaderboard
+           GROUP BY 1`,
+        );
+        rows = this.ctx.storage.sql
+          .exec<{ bucket: number; cnt: number }>(`SELECT bucket, cnt FROM leaderboard_buckets`)
+          .toArray();
+      }
+    }
+    const map = new Map<number, number>();
+    let total = 0;
+    for (const r of rows) {
+      const c = Number(r.cnt);
+      if (c > 0) {
+        map.set(Number(r.bucket), c);
+        total += c;
+      }
+    }
+    this.bucketCounts = map;
+    this.totalPlayersCount = total;
+    return map;
+  }
+
+  private adjustBucket(timeMs: number, delta: number): void {
+    if (!delta) return;
+    const buckets = this.ensureBuckets();
+    const b = Math.floor(timeMs / RANK_BUCKET_MS);
+    const prev = buckets.get(b) ?? 0;
+    const next = Math.max(0, prev + delta);
+    if (next === 0) {
+      buckets.delete(b);
+      this.ctx.storage.sql.exec(`DELETE FROM leaderboard_buckets WHERE bucket = ?`, b);
+    } else {
+      buckets.set(b, next);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO leaderboard_buckets (bucket, cnt) VALUES (?, ?)
+         ON CONFLICT(bucket) DO UPDATE SET cnt = excluded.cnt`,
+        b,
+        next,
+      );
+    }
+    this.totalPlayersCount = Math.max(0, this.totalPlayersCount + (next - prev));
+  }
+
+  private runBucketTx<T>(fn: () => T): T {
+    this.ensureBuckets();
+    try {
+      return this.ctx.storage.transactionSync(fn);
+    } catch (err) {
+      this.bucketCounts = null;
+      this.lbCache = null;
+      throw err;
+    }
   }
 
   private isNonceUsed(nonce: string, now: number): boolean {
@@ -436,6 +513,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
     if (rows.length === 0) return keepPlayerId;
     const winnerId = rows[0]!.player_id;
     for (let i = 1; i < rows.length; i++) {
+      this.adjustBucket(Number(rows[i]!.time_ms), -1);
       this.ctx.storage.sql.exec(`DELETE FROM leaderboard WHERE player_id = ?`, rows[i]!.player_id);
     }
     this.ctx.storage.sql.exec(
@@ -480,10 +558,8 @@ export class PocketIslandRoom extends DurableObject<Env> {
       updatedAt: Number(r.updated_at),
       replayJson: typeof r.replay_json === "string" && r.replay_json.length > 0 && r.replay_json.length <= MAX_REPLAY_JSON_BYTES ? r.replay_json : null,
     }));
-    const countRow = this.ctx.storage.sql
-      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
-      .one();
-    const totalPlayers = Number(countRow?.cnt ?? 0);
+    this.ensureBuckets();
+    const totalPlayers = this.totalPlayersCount;
     const tenthMs = rawTop10.length >= 10 ? rawTop10[9]!.timeMs : null;
     this.lbCache = { rawTop10, totalPlayers, tenthMs };
     return this.lbCache;
@@ -514,34 +590,38 @@ export class PocketIslandRoom extends DurableObject<Env> {
   private scoreWrites = 0;
 
   private pruneLeaderboardTail(): void {
-    if ((++this.scoreWrites % 100) !== 0) return;
-    // Keep all player scores (up to 100k); only null out replay_json beyond top 2,000 to bound storage
-    const row = this.ctx.storage.sql
-      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
-      .one();
-    const total = Number(row?.cnt ?? 0);
-    if (total > MAX_STORED_REPLAYS) {
-      const replayExcess = total - MAX_STORED_REPLAYS;
+    if ((++this.scoreWrites % 200) !== 0) return;
+    this.ensureBuckets();
+    const excess = this.totalPlayersCount - MAX_LEADERBOARD_ROWS;
+    if (excess > 0) {
+      this.runBucketTx(() => {
+        const doomed = this.ctx.storage.sql
+          .exec<{ player_id: string; time_ms: number }>(
+            `SELECT player_id, time_ms FROM leaderboard
+             ORDER BY time_ms DESC, updated_at DESC
+             LIMIT ?`,
+            excess,
+          )
+          .toArray();
+        for (const d of doomed) {
+          this.adjustBucket(Number(d.time_ms), -1);
+          this.ctx.storage.sql.exec(`DELETE FROM leaderboard WHERE player_id = ?`, d.player_id);
+        }
+      });
+    }
+    // Safety valve: if large replays ever push SQLite past 4 GB (inside 5 GB free / 10 GB paid),
+    // strip replay_json from the slowest tail runs while keeping all scores intact.
+    if (this.ctx.storage.sql.databaseSize > 4_000_000_000) {
       this.ctx.storage.sql.exec(
-        `UPDATE leaderboard SET replay_json = NULL WHERE player_id IN (
+        `UPDATE leaderboard SET replay_json = NULL
+         WHERE player_id IN (
            SELECT player_id FROM leaderboard
            WHERE replay_json IS NOT NULL
            ORDER BY time_ms DESC, updated_at DESC
-           LIMIT ?
+           LIMIT 5000
          )`,
-        replayExcess,
       );
     }
-    const excess = total - MAX_LEADERBOARD_ROWS;
-    if (excess <= 0) return;
-    this.ctx.storage.sql.exec(
-      `DELETE FROM leaderboard WHERE player_id IN (
-         SELECT player_id FROM leaderboard
-         ORDER BY time_ms DESC, updated_at DESC
-         LIMIT ?
-       )`,
-      excess,
-    );
   }
 
   private recordTelemetry(body: Record<string, unknown>): boolean {
@@ -841,6 +921,15 @@ export class PocketIslandRoom extends DurableObject<Env> {
     };
   }
 
+  private countFasterBuckets(bucket: number): number {
+    const buckets = this.ensureBuckets();
+    let ahead = 0;
+    for (const [b, c] of buckets) {
+      if (b < bucket) ahead += c;
+    }
+    return ahead;
+  }
+
   private queryRankForPlayer(playerId: string): { rank: number; timeMs: number } | null {
     this.ensureSchema();
     const existing = this.ctx.storage.sql
@@ -850,25 +939,39 @@ export class PocketIslandRoom extends DurableObject<Env> {
       )
       .toArray();
     if (existing.length === 0) return null;
-    const { time_ms, updated_at } = existing[0]!;
-    const ahead = this.ctx.storage.sql
+    const timeMs = Number(existing[0]!.time_ms);
+    const updatedAt = Number(existing[0]!.updated_at);
+    const bucket = Math.floor(timeMs / RANK_BUCKET_MS);
+    const bucketStartMs = bucket * RANK_BUCKET_MS;
+    const aheadInFasterBuckets = this.countFasterBuckets(bucket);
+    const aheadInBucket = this.ctx.storage.sql
       .exec<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM leaderboard
-         WHERE time_ms < ? OR (time_ms = ? AND updated_at < ?)`,
-        time_ms,
-        time_ms,
-        updated_at,
+         WHERE time_ms >= ? AND time_ms <= ?
+           AND (time_ms < ? OR updated_at < ?)`,
+        bucketStartMs,
+        timeMs,
+        timeMs,
+        updatedAt,
       )
       .one();
-    return { rank: Number(ahead?.cnt ?? 0) + 1, timeMs: Number(time_ms) };
+    return { rank: aheadInFasterBuckets + Number(aheadInBucket?.cnt ?? 0) + 1, timeMs };
   }
 
   private queryRankForTime(timeMs: number): number {
     this.ensureSchema();
-    const ahead = this.ctx.storage.sql
-      .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard WHERE time_ms <= ?`, timeMs)
+    const bucket = Math.floor(timeMs / RANK_BUCKET_MS);
+    const bucketStartMs = bucket * RANK_BUCKET_MS;
+    const aheadInFasterBuckets = this.countFasterBuckets(bucket);
+    const aheadInBucket = this.ctx.storage.sql
+      .exec<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM leaderboard
+         WHERE time_ms >= ? AND time_ms <= ?`,
+        bucketStartMs,
+        timeMs,
+      )
       .one();
-    return Number(ahead?.cnt ?? 0) + 1;
+    return aheadInFasterBuckets + Number(aheadInBucket?.cnt ?? 0) + 1;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -957,7 +1060,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
       const playerId = sanitizePlayerId((parsed as Record<string, unknown>)?.playerId);
       if (!playerId) return jsonResponse({ ok: false, error: "Invalid player ID." }, 400);
 
-      const winnerId = this.deduplicateXAccount(xSession.xId, playerId, xSession.xUsername);
+      const winnerId = this.runBucketTx(() => this.deduplicateXAccount(xSession.xId, playerId, xSession.xUsername));
       this.lbCache = null;
       const { top10, totalPlayers } = this.formatPublicTop10(winnerId, xSession.xId);
       return jsonResponse({ ok: true, xUsername: xSession.xUsername, top10, totalPlayers });
@@ -1003,7 +1106,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
       if (url.pathname === "/api/rename") {
         let effectiveId = playerId;
         if (xSession) {
-          effectiveId = this.deduplicateXAccount(xSession.xId, playerId, xSession.xUsername);
+          effectiveId = this.runBucketTx(() => this.deduplicateXAccount(xSession.xId, playerId, xSession.xUsername));
         } else {
           this.ctx.storage.sql.exec(
             `UPDATE leaderboard SET name = ?, x_username = NULL, x_user_id = NULL WHERE player_id = ?`,
@@ -1099,7 +1202,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
       const replayJson = sanitized.json;
 
       let isNewBest = false;
-      this.ctx.storage.transactionSync(() => {
+      this.runBucketTx(() => {
         this.recordNonceUsed(token.nonce, now);
         if (existing.length === 0) {
           this.ctx.storage.sql.exec(
@@ -1116,8 +1219,10 @@ export class PocketIslandRoom extends DurableObject<Env> {
             now,
             replayJson,
           );
+          this.adjustBucket(verifiedTimeMs, 1);
           isNewBest = true;
         } else if (verifiedTimeMs < Number(existing[0]!.time_ms)) {
+          const oldTimeMs = Number(existing[0]!.time_ms);
           const entryId = existing[0]!.entry_id || makeEntryId();
           this.ctx.storage.sql.exec(
             `UPDATE leaderboard SET entry_id = ?, name = ?, x_username = ?, x_user_id = ?, time_ms = ?, powers_used = ?, updated_at = ?, replay_json = ?
@@ -1132,6 +1237,8 @@ export class PocketIslandRoom extends DurableObject<Env> {
             replayJson,
             effectivePlayerId,
           );
+          this.adjustBucket(oldTimeMs, -1);
+          this.adjustBucket(verifiedTimeMs, 1);
           isNewBest = true;
         } else {
           this.ctx.storage.sql.exec(
