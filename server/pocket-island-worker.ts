@@ -70,7 +70,8 @@ const MIN_TIME_MS = 1200; // 1.2s anti-cheat floor for 10,000 -> 0
 const MAX_TIME_MS = 3_600_000; // 1 hour ceiling
 const MAX_BODY_BYTES = 2048;
 const MAX_SCORE_BODY_BYTES = 18432; // accommodates compact replay log + signed run token
-const MAX_LEADERBOARD_ROWS = 500;
+const MAX_LEADERBOARD_ROWS = 100_000; // keep all scores; 100k rows ~10MB inside 5GB SQLite
+const MAX_STORED_REPLAYS = 2000; // keep full replay logs for top 2,000 runs
 const MAX_METRICS_PLAYERS = 25000;
 const PRUNE_EVERY_N_WRITES = 200;
 
@@ -510,11 +511,28 @@ export class PocketIslandRoom extends DurableObject<Env> {
     };
   }
 
+  private scoreWrites = 0;
+
   private pruneLeaderboardTail(): void {
+    if ((++this.scoreWrites % 100) !== 0) return;
+    // Keep all player scores (up to 100k); only null out replay_json beyond top 2,000 to bound storage
     const row = this.ctx.storage.sql
       .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM leaderboard`)
       .one();
-    const excess = Number(row?.cnt ?? 0) - MAX_LEADERBOARD_ROWS;
+    const total = Number(row?.cnt ?? 0);
+    if (total > MAX_STORED_REPLAYS) {
+      const replayExcess = total - MAX_STORED_REPLAYS;
+      this.ctx.storage.sql.exec(
+        `UPDATE leaderboard SET replay_json = NULL WHERE player_id IN (
+           SELECT player_id FROM leaderboard
+           WHERE replay_json IS NOT NULL
+           ORDER BY time_ms DESC, updated_at DESC
+           LIMIT ?
+         )`,
+        replayExcess,
+      );
+    }
+    const excess = total - MAX_LEADERBOARD_ROWS;
     if (excess <= 0) return;
     this.ctx.storage.sql.exec(
       `DELETE FROM leaderboard WHERE player_id IN (
