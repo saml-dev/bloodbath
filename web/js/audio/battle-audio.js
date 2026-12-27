@@ -1,17 +1,30 @@
-// All times are on the audio clock. Only the slow-changing island ambience
-// and percussion sequencer need the simulation tick.
+const CLIPS = [
+  'meteor-launch', 'meteor-impact', 'lightning', 'freeze', 'ice-shatter',
+  'tornado-cast', 'tornado-loop', 'firestorm', 'volcano', 'steam', 'party',
+  'rave-drop', 'void-open', 'void-implode', 'deathray', 'prism', 'blood-burst',
+  'slowmo-drop', 'title-slam', 'victory', 'splash', 'select',
+];
+const MAX_VOICES = 20;
+
+function vary(center, spread) {
+  return center + (Math.random() * 2 - 1) * spread;
+}
+
 export function createBattleAudio() {
   const host = globalThis.window;
   const Audio = host?.AudioContext || host?.webkitAudioContext;
   const gestures = ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'keydown', 'click'];
   const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-  const sources = new Set();
-  const stealable = [];
-  const random = Math.random;
-  let enabled = false;
-  let ctx, limiter, bus, noise, bassWave, unlockEl, iosSessionUnlocked = false, listening = false, resuming = false;
-  let wind, fire, holeBuildup = null, nextSnap = 0, nextBeat = 0, step = 0, rave = false;
-  let living = -1, drowned = 0, burned = 0, direct = 0;
+  const buffers = new Map();
+  const loading = new Set();
+  const retryAfter = new Map();
+  const voices = new Set();
+  const fading = new Set();
+  const loops = new Map();
+  let enabled = false, finished = false;
+  let ctx, limiter, unlockEl, iosSessionUnlocked = false, listening = false;
+  let windLevel = 0, partyRate = 0, drowned;
+  let nextSplash = 0, nextRay = 0;
 
   function listen(on) {
     if (!Audio || on === listening) return;
@@ -23,10 +36,10 @@ export function createBattleAudio() {
   }
 
   function syncState() {
-    resuming = false;
     if (ctx && (ctx.state === 'interrupted' || ctx.state === 'suspended')) {
       iosSessionUnlocked = false;
     }
+    if (ctx?.state === 'running') syncLoops();
     listen(enabled && (ctx?.state !== 'running' || !iosSessionUnlocked));
   }
 
@@ -53,7 +66,7 @@ export function createBattleAudio() {
         if (p && typeof p.then === 'function') {
           p.then(() => {
             iosSessionUnlocked = true;
-            if (ctx?.state === 'running') listen(false);
+            syncState();
           }, () => {});
         } else {
           iosSessionUnlocked = true;
@@ -62,585 +75,327 @@ export function createBattleAudio() {
     } catch {}
   }
 
-  function unlock() {
-    if (!enabled || !Audio) return;
-    unlockIosPlayback();
-    if (ctx?.state === 'running') {
-      if (iosSessionUnlocked) listen(false);
-      return;
+  function createMixer() {
+    limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -8;
+    limiter.knee.value = 10;
+    limiter.ratio.value = 6;
+    limiter.attack.value = 0.002;
+    limiter.release.value = 0.15;
+    // Simultaneous casts can outrun the compressor's attack. Keep
+    // ordinary hits linear and round off only the loudest peaks.
+    const headroom = ctx.createGain();
+    headroom.gain.value = 0.25;
+    const safety = ctx.createWaveShaper();
+    const curve = new Float32Array(513);
+    for (let i = 0; i < curve.length; i++) {
+      const x = (i - 256) / 64; // Restore the gain across the full ±4 range.
+      const excess = Math.abs(x) - 0.7;
+      curve[i] = excess <= 0 ? x : Math.sign(x) * (0.7 + 0.27 * Math.tanh(excess / 0.27));
     }
+    safety.curve = curve;
+    limiter.connect(headroom);
+    headroom.connect(safety);
+    safety.connect(ctx.destination);
+  }
+
+  async function loadClip(key) {
+    if (!enabled || !ctx || loading.has(key) || buffers.has(key)) return;
+    loading.add(key);
+    try {
+      const response = await fetch(`./sfx/${key}.mp3?v=1`);
+      if (!response.ok) {
+        retryAfter.set(key, Date.now() + 5000);
+        return;
+      }
+      const bytes = await response.arrayBuffer();
+      // Older Safari only supports the callback form.
+      const buffer = await new Promise((resolve, reject) => {
+        ctx.decodeAudioData(bytes, resolve, reject)?.then(resolve, reject);
+      });
+      retryAfter.delete(key);
+      buffers.set(key, buffer);
+      if (key === 'party' || key === 'tornado-loop') syncLoops();
+    } catch {
+      // Retry after a short cooldown on a subsequent cast or unlock.
+      retryAfter.set(key, Date.now() + 5000);
+    } finally {
+      loading.delete(key);
+    }
+  }
+
+  function unlock(event) {
+    if (!enabled || !Audio || event?.isTrusted === false) return;
+    if (event?.type === 'keydown' && host.navigator?.userActivation?.isActive === false) return;
+    unlockIosPlayback();
     try {
       if (!ctx || ctx.state === 'closed') {
+        if (ctx) clear();
         try {
           ctx = new Audio({ latencyHint: 'interactive' });
         } catch {
           ctx = new Audio();
         }
         ctx.onstatechange = syncState;
-        limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -8;
-        limiter.knee.value = 10;
-        limiter.ratio.value = 6;
-        limiter.attack.value = 0.002;
-        limiter.release.value = 0.15;
-        // Simultaneous casts can outrun the compressor's attack. Keep
-        // ordinary hits linear and round off only the loudest peaks.
-        const headroom = ctx.createGain();
-        headroom.gain.value = 0.25;
-        const safety = ctx.createWaveShaper();
-        const curve = new Float32Array(513);
-        for (let i = 0; i < curve.length; i++) {
-          const x = (i - 256) / 64; // Restore the gain across the full ±4 range.
-          const excess = Math.abs(x) - 0.7;
-          curve[i] = excess <= 0 ? x : Math.sign(x) * (0.7 + 0.27 * Math.tanh(excess / 0.27));
-        }
-        safety.curve = curve;
-        limiter.connect(headroom);
-        headroom.connect(safety);
-        safety.connect(ctx.destination);
-        // A few soft harmonics keep the weight of a hit audible on phone speakers.
-        bassWave = ctx.createPeriodicWave(
-          new Float32Array(6), new Float32Array([0, 1, 0.38, 0.24, 0.13, 0.07]),
-        );
-        // Share a short noise table. Each burst reads a different slice.
-        noise = ctx.createBuffer(1, 65536, ctx.sampleRate);
-        const samples = noise.getChannelData(0);
-        for (let i = 0; i < samples.length; i++) samples[i] = random() * 2 - 1;
+        createMixer();
       }
-      // Keep both calls in the gesture handler for mobile Safari.
-      resuming = true;
-      ctx.resume().then(syncState, syncState);
-      const silent = ctx.createBufferSource();
-      silent.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
-      silent.connect(ctx.destination);
-      silent.start();
+      if (ctx.state !== 'running') ctx.resume().then(syncState, syncState);
+      for (const key of CLIPS) loadClip(key);
       if (ctx.state === 'running' && iosSessionUnlocked) listen(false);
     } catch {
       // A blocked context can be retried on the next eligible gesture.
-      resuming = false;
       listen(enabled);
     }
-  }
-
-  function output() {
-    if (!bus) {
-      bus = ctx.createGain();
-      bus.connect(limiter);
-    }
-    return bus;
-  }
-
-  function stopHoleBuildup(t) {
-    if (!holeBuildup) return;
-    const prev = holeBuildup;
-    holeBuildup = null;
-    try {
-      prev.gain.gain.setTargetAtTime(0, t, 0.008);
-      for (const s of prev.sources) {
-        try { s.stop(t + 0.045); } catch {}
-      }
-    } catch {}
-  }
-
-  // Retire the whole mix, including hits scheduled in the future. A fast
-  // unmute or reset gets a fresh bus and can't bring back a previous tail.
-  function fadeOut() {
-    wind = fire = null;
-    holeBuildup = null;
-    nextBeat = nextSnap = step = 0;
-    stealable.length = 0;
-    if (!bus) return;
-    const now = ctx.currentTime;
-    try { bus.gain.setTargetAtTime(0, now, 0.005); } catch {}
-    for (const source of sources) {
-      try { source.stop(now + 0.04); } catch {}
-    }
-    sources.clear();
-    bus = null;
   }
 
   function setEnabled(value, fromGesture = true) {
     enabled = Boolean(value);
     if (!enabled) fadeOut();
     listen(enabled && (ctx?.state !== 'running' || !iosSessionUnlocked));
-    const canUnlockNow = fromGesture && (host?.navigator?.userActivation?.isActive ?? true);
-    if (enabled && canUnlockNow) unlock();
+    if (enabled && fromGesture) unlock();
   }
 
-  function ended(event) {
-    const target = event.target;
-    sources.delete(target);
-    const idx = stealable.indexOf(target);
-    if (idx !== -1) stealable.splice(idx, 1);
+  function retire(voice) {
+    voices.delete(voice);
+    if (loops.get(voice.key) === voice) loops.delete(voice.key);
   }
 
-  function evictStealable(t, maxEvict = 3) {
-    let evicted = 0;
-    while (evicted < maxEvict && stealable.length > 0) {
-      const victim = stealable.shift();
-      if (!sources.has(victim)) continue;
-      sources.delete(victim);
-      try { victim.stop(t); } catch {}
-      evicted++;
+  function dispose(voice) {
+    retire(voice);
+    fading.delete(voice);
+    voice.source.onended = null;
+    voice.source.disconnect();
+    voice.volume.disconnect();
+    voice.panner?.disconnect();
+  }
+
+  function fade(voice, duration) {
+    retire(voice);
+    if (ctx?.state !== 'running') {
+      try { voice.source.stop(); } catch {}
+      dispose(voice);
+      return;
     }
-    return evicted;
-  }
-
-  function start(source, time, duration, isStealable = false) {
-    sources.add(source);
-    if (isStealable) {
-      stealable.push(source);
-      if (stealable.length > 32) stealable.shift();
+    fading.add(voice);
+    try {
+      const now = ctx.currentTime;
+      const gain = voice.volume.gain;
+      gain.cancelScheduledValues(now);
+      gain.setTargetAtTime(0, now, duration / 6);
+      voice.source.stop(now + duration);
+    } catch {
+      try { voice.source.stop(); } catch {}
+      dispose(voice);
     }
-    source.onended = ended;
-    if (source.buffer) source.start(time, random() * noise.duration);
-    else source.start(time);
-    if (duration) source.stop(time + duration);
   }
 
-  function envelope(node, time, duration, peak, attack, dest) {
-    const volume = ctx.createGain();
-    const gain = volume.gain;
-    gain.setValueAtTime(0, time);
-    gain.linearRampToValueAtTime(peak, time + attack);
-    // Let the body ring before damping the tail.
-    gain.exponentialRampToValueAtTime(peak * 0.28, time + attack + (duration - attack) * 0.36);
-    gain.exponentialRampToValueAtTime(peak * 0.001, time + duration - 0.004);
-    gain.linearRampToValueAtTime(0, time + duration);
-    node.connect(volume);
-    volume.connect(dest || output());
-  }
-
-  // The initial transient settles in a few milliseconds. Only a small
-  // change in pitch follows as the skin or impact loses tension.
-  function strike(t, hz, length, level, attack = 0.004) {
-    const osc = ctx.createOscillator();
-    osc.setPeriodicWave(bassWave);
-    osc.frequency.setValueAtTime(hz * 1.55, t);
-    osc.frequency.exponentialRampToValueAtTime(hz, t + 0.026);
-    osc.frequency.exponentialRampToValueAtTime(hz * 0.92, t + length);
-    envelope(osc, t, length, level, attack);
-    start(osc, t, length);
-  }
-
-  function filteredNoise(hz, q, type) {
-    const source = ctx.createBufferSource();
-    source.buffer = noise;
-    source.loop = true;
-    // Keep the noise energy per Hz consistent on high sample-rate outputs.
-    source.playbackRate.value = 44100 / ctx.sampleRate;
-    const filter = ctx.createBiquadFilter();
-    filter.type = type;
-    filter.Q.value = q;
-    filter.frequency.value = hz;
-    source.connect(filter);
-    return { source, filter };
-  }
-
-  function rush(t, from, to, length, level, attack = 0.004, q = 0.8, type = 'bandpass', dest, isStealable = false) {
-    const { source, filter } = filteredNoise(from, q, type);
-    filter.frequency.setValueAtTime(from, t);
-    filter.frequency.exponentialRampToValueAtTime(to, t + attack + (length - attack) * 0.4);
-    envelope(filter, t, length, level, attack, dest);
-    start(source, t, length, isStealable);
-    return source;
-  }
-
-  function chime(t, hz, length, level, type = 'sine', attack = 0.002) {
-    const osc = ctx.createOscillator();
-    osc.type = type;
-    osc.frequency.setValueAtTime(hz, t);
-    osc.frequency.exponentialRampToValueAtTime(hz * 0.992, t + length);
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.Q.value = 6.5;
-    filter.frequency.value = hz;
-    osc.connect(filter);
-    envelope(filter, t, length, level, attack);
-    start(osc, t, length);
-  }
-
-  // Check the budget once per gesture so a layered hit keeps all its parts.
-  // Evict oldest stealable ambient/loss voices so direct player casts aren't dropped.
-  function cue(spacing, render, limit = 32, canSteal = true) {
-    let last = -Infinity;
-    return (variant) => {
-      if (!enabled) return;
-      if (!ctx || ctx.state !== 'running') unlock();
-      // The first cast can occur in the same event that called resume().
-      if (!ctx || (ctx.state !== 'running' && !resuming)) return;
-      const t = ctx.currentTime;
-      if (t - last < spacing) return;
-      if (sources.size >= limit) {
-        if (!canSteal || !evictStealable(t, 3) || sources.size >= limit) return;
+  function fadeOut() {
+    windLevel = partyRate = nextRay = nextSplash = 0;
+    // Each voice has its own gain so an immediate unmute can't revive old tails.
+    try {
+      for (const voice of [...voices]) fade(voice, 0.04);
+      if (ctx?.state !== 'running') {
+        for (const voice of [...fading]) {
+          try { voice.source.stop(); } catch {}
+          dispose(voice);
+        }
       }
-      last = t;
-      render(t, 0.95 + random() * 0.1, variant);
-    };
+    } catch {}
   }
-
-  function boom(t, p, level) {
-    strike(t, 53 * p, 0.82, level);
-    rush(t, 860 * p, 180, 0.31, level * 1.9, 0.003, 0, 'lowpass');
-    rush(t + 0.018, 132 * p, 68, 1.12, level * 3.5, 0.055, 0.75);
-  }
-
-  function thunder(t, p, scale = 1) {
-    // A split crack, then two overlapping rolls at different distances.
-    rush(t, 3300 * p, 840, 0.095, 0.34 * scale, 0.001);
-    rush(t + 0.029, 1560, 330, 0.26, 0.54 * scale, 0.002, 0.65);
-    strike(t + 0.036, 67 * p, 0.56, 0.32 * scale);
-    rush(t + 0.05, 240 * p, 89, 1.04, 1.65 * scale, 0.03, 0.7);
-    rush(t + 0.19, 118, 61, 1.16, 1.34 * scale, 0.12, 0.85);
-  }
-
-  function fracture(t, p, scale = 1) {
-    rush(t, 1850 * p, 620, 0.095, 0.37 * scale, 0.002);
-    rush(t + 0.027, 3800 * p, 1900, 0.14, 0.22 * scale, 0.002, 2.6);
-    rush(t + 0.076, 1150 * p, 910, 0.23, 0.4 * scale, 0.003, 4);
-  }
-
-  function spin(t, p, scale = 1) {
-    rush(t, 130, 245 * p, 0.92, 1.64 * scale, 0.18, 2, 'lowpass');
-    rush(t + 0.13, 490 * p, 148, 0.97, 0.56 * scale, 0.16, 1.3);
-  }
-
-  function drum(t, hz, level, isStealable = false) {
-    const osc = ctx.createOscillator();
-    osc.setPeriodicWave(bassWave);
-    osc.frequency.setValueAtTime(hz * 1.55, t);
-    osc.frequency.exponentialRampToValueAtTime(hz, t + 0.026);
-    osc.frequency.exponentialRampToValueAtTime(hz * 0.92, t + 0.38);
-    envelope(osc, t, 0.38, level, 0.004);
-    start(osc, t, 0.38, isStealable);
-    rush(t, 760, 270, 0.09, level * 1.45, 0.003, 0.8, 'bandpass', undefined, isStealable);
-  }
-
-  // Routine single-cast gains pulled back ~25-30% for dynamic headroom against flagship combos
-  const playMeteorLaunch = cue(0.06, (t, p) => {
-    // Crest just before contact, leaving space for the impact.
-    rush(t, 235 * p, 95, 0.46, 0.90, 0.225, 0.78);
-    rush(t, 1220 * p, 340, 0.35, 0.26, 0.17);
-  });
-  const playMeteorImpact = cue(0.05, (t, p) => {
-    boom(t, p, 0.34);
-    rush(t + 0.065, 1240 * p, 390, 0.39, 0.20, 0.012);
-  });
-  const playLightning = cue(0.055, (t, p) => thunder(t, p, 0.72));
-  const playFreeze = cue(0.09, (t, p) => {
-    rush(t, 380, 1240, 0.52, 0.22, 0.11, 1.4);
-    rush(t, 194 * p, 110, 0.68, 0.86, 0.08, 1.6);
-    fracture(t + 0.115, p, 0.72);
-    // Crisp crystalline glass chimes
-    chime(t + 0.035, 2480 * p, 0.28, 0.08, 'sine');
-    chime(t + 0.08, 3720 * p, 0.24, 0.06, 'triangle');
-    chime(t + 0.135, 4960 * p, 0.20, 0.045, 'sine');
-  });
-  const playVortex = cue(0.13, (t, p) => {
-    spin(t, p, 0.72);
-    rush(t + 0.31, 94 * p, 67, 0.98, 0.98, 0.16);
-  });
-  const playFirestorm = cue(0.09, (t, p) => {
-    strike(t, 78 * p, 0.45, 0.18);
-    rush(t, 270, 990 * p, 0.48, 0.42, 0.075);
-    rush(t + 0.045, 455, 142, 1.02, 0.92, 0.09, 0, 'lowpass');
-  });
-  function pressure(t, from, to, length, level, attack, dest) {
-    const osc = ctx.createOscillator();
-    osc.setPeriodicWave(bassWave);
-    osc.frequency.setValueAtTime(from, t);
-    osc.frequency.exponentialRampToValueAtTime(to, t + length);
-    envelope(osc, t, length, level, attack, dest);
-    start(osc, t, length);
-    return osc;
-  }
-  const playBlackHole = cue(0.2, (t, p) => {
-    stopHoleBuildup(t);
-    const hg = ctx.createGain();
-    hg.gain.setValueAtTime(1, t);
-    hg.connect(output());
-    const hs = [
-      pressure(t, 104 * p, 31, 1.6, 0.26, 0.078, hg),
-      pressure(t, 36, 63 * p, 2.57, 0.17, 1.44, hg),
-      rush(t, 860, 74, 1.12, 0.62, 0.094, 1.6, 'bandpass', hg),
-      rush(t + 0.28, 97, 620, 2.27, 0.50, 1.91, 2.1, 'bandpass', hg),
-    ];
-    holeBuildup = { gain: hg, sources: hs };
-  });
-  const playBlackHoleImplodeCue = cue(0.2, (t, p, supercharged) => {
-    stopHoleBuildup(t);
-    rush(t, 240, 3300, 0.108, 0.43, 0.068, 2.8);
-    boom(t + 0.088, 0.83 * p, supercharged ? 0.73 : 0.54);
-    pressure(t + 0.093, 79 * p, 24, 1.1, 0.31, 0.007);
-    if (supercharged) rush(t + 0.12, 1800, 160, 0.84, 0.54, 0.02);
-  }, 52);
-  const playBlackHoleImplode = (supercharged) => {
-    if (ctx) stopHoleBuildup(ctx.currentTime);
-    playBlackHoleImplodeCue(supercharged);
-  };
-  const playDeathRay = cue(0.1, (t, p) => {
-    pressure(t, 137 * p, 39, 0.34, 0.24, 0.006);
-    rush(t, 4300, 980, 0.13, 0.13, 0.002, 1.3);
-    rush(t, 320, 92, 0.46, 0.74, 0.01, 0.8);
-    rush(t + 0.05, 930, 2650 * p, 0.24, 0.12, 0.073, 2.2);
-  });
-  const playPrismRefract = cue(0.32, (t, p) => {
-    strike(t, 49 * p, 0.7, 0.42);
-    pressure(t, 74 * p, 69 * p, 0.73, 0.19, 0.02);
-    fracture(t, p);
-    for (const ratio of [1, 1.503, 2.02]) {
-      rush(t + 0.018, 730 * ratio * p, 1260 * ratio, 0.73, 0.29, 0.048, 12);
-    }
-    // Prismatic crystalline sheen harmonics
-    chime(t + 0.02, 2093 * p, 0.42, 0.095, 'sine');
-    chime(t + 0.065, 3136 * p, 0.36, 0.08, 'triangle');
-    chime(t + 0.12, 4698 * p, 0.30, 0.065, 'sine');
-  }, 48);
-  const playGravityLensCue = cue(0.28, (t, p) => {
-    stopHoleBuildup(t);
-    pressure(t, 42, 147, 0.19, 0.48, 0.1);
-    rush(t, 180, 2400, 0.19, 0.61, 0.09, 1.7);
-    boom(t + 0.127, 0.77 * p, 0.81);
-    rush(t + 0.16, 2900, 91, 0.81, 0.53, 0.014);
-    strike(t + 0.24, 58 * p, 1.52, 0.39, 0.036);
-    rush(t + 0.24, 140, 45, 1.85, 1.56, 0.19);
-  }, 56);
-  const playGravityLens = () => {
-    if (ctx) stopHoleBuildup(ctx.currentTime);
-    playGravityLensCue();
-  };
-  const playTikiParty = cue(0.12, (t, p) => {
-    drum(t, 87 * p, 0.18);
-    drum(t + 0.105, 124 * p, 0.10);
-    drum(t + 0.27, 65 * p, 0.21);
-  });
-
-  const playFirenado = cue(0.18, (t, p) => {
-    spin(t, p);
-    boom(t + 0.16, 1.15 * p, 0.34);
-    rush(t + 0.22, 360, 1470, 0.73, 0.44, 0.16);
-  }, 44);
-  const playThundernado = cue(0.18, (t, p) => {
-    spin(t, p);
-    thunder(t + 0.095, p, 0.96);
-  }, 44);
-  const playBlizzardnado = cue(0.18, (t, p) => {
-    spin(t, p);
-    rush(t + 0.06, 1460, 530, 0.94, 0.37, 0.18, 1.7);
-    fracture(t + 0.24, p);
-  }, 44);
-  const playVolcanoEruption = cue(0.42, (t, p) => {
-    rush(t, 87, 270, 1.65, 1.8, 0.31, 0.8);
-    boom(t + 0.105, 0.88 * p, 0.48);
-    strike(t + 0.36, 63 * p, 0.75, 0.33);
-    rush(t + 0.31, 590, 90, 1.71, 1.16, 0.11, 0, 'lowpass');
-  }, 48);
-  const playIceShatter = cue(0.085, (t, p) => {
-    strike(t, 92 * p, 0.39, 0.19);
-    fracture(t, p, 0.88);
-    rush(t + 0.1, 2450, 920, 0.45, 0.18, 0.04, 1.7);
-    // Sharp glassy shatter chimes
-    chime(t + 0.01, 2860 * p, 0.22, 0.09, 'triangle');
-    chime(t + 0.045, 4180 * p, 0.18, 0.07, 'sine');
-    chime(t + 0.09, 5580 * p, 0.15, 0.05, 'sine');
-  }, 44);
-  const playRaveDrop = cue(0.22, (t, p) => {
-    rush(t, 640, 150, 0.28, 0.56, 0.09);
-    boom(t + 0.105, 0.94 * p, 0.38);
-    drum(t + 0.34, 73, 0.19);
-  }, 44);
-  const playSteamQuench = cue(0.1, (t, p) => {
-    rush(t, 310 * p, 116, 0.64, 0.92, 0.021, 0.8);
-    rush(t, 2000, 740, 0.88, 0.22, 0.058, 0.65);
-    rush(t + 0.094, 3600, 1800, 0.6, 0.09, 0.11);
-  }, 44);
-
-  const playSelectPower = cue(0.038, (t, p) => {
-    strike(t, 155 * p, 0.107, 0.09, 0.002);
-    rush(t, 930, 530, 0.046, 0.12, 0.002);
-  }, 44);
 
   function clear() {
     fadeOut();
-    living = -1;
+    drowned = undefined;
+    finished = false;
+  }
+
+  function makeRoom() {
+    if (voices.size >= MAX_VOICES) {
+      // Keep the two background loops stable and protect finale hits.
+      for (const voice of voices) {
+        if (!voice.finale && !voice.source.loop) {
+          fade(voice, 0.012);
+          break;
+        }
+      }
+      if (voices.size >= MAX_VOICES) return false;
+    }
+    // Bound even the short release tails during same-frame bursts.
+    if (voices.size + fading.size >= MAX_VOICES + 3) {
+      const oldest = fading.values().next().value;
+      try { oldest.source.stop(); } catch {}
+      dispose(oldest);
+    }
+    return true;
+  }
+
+  function play(key, level, { rate = vary(1, 0.06), pan = vary(0, 0.19), loop = false, finale = false } = {}) {
+    const buffer = buffers.get(key);
+    if (!buffer) {
+      if (enabled && ctx?.state === 'running' && !loading.has(key) && Date.now() >= (retryAfter.get(key) || 0)) {
+        loadClip(key);
+      }
+      return;
+    }
+    if (!enabled || ctx?.state !== 'running' || !makeRoom()) return;
+    const source = ctx.createBufferSource();
+    const volume = ctx.createGain();
+    source.buffer = buffer;
+    source.loop = loop;
+    source.playbackRate.value = rate;
+    volume.gain.value = loop ? 0 : level;
+    source.connect(volume);
+    let panner;
+    if (pan && ctx.createStereoPanner) {
+      try {
+        panner = ctx.createStereoPanner();
+        panner.pan.value = pan;
+      } catch {
+        panner = null;
+      }
+    }
+    if (panner) volume.connect(panner);
+    (panner || volume).connect(limiter);
+    const voice = { key, source, volume, panner, finale, rate };
+    source.onended = () => dispose(voice);
+    voices.add(voice);
+    source.start();
+    return voice;
+  }
+
+  function setLoop(key, level, rate) {
+    let voice = loops.get(key);
+    if (!level) {
+      if (voice) fade(voice, 0.24);
+      return;
+    }
+    if (!voice) {
+      voice = play(key, level, { rate, pan: 0, loop: true });
+      if (!voice) return;
+      loops.set(key, voice);
+    }
+    if (voice.level !== level) {
+      voice.volume.gain.setTargetAtTime(level, ctx.currentTime, 0.065);
+      voice.level = level;
+    }
+    if (voice.rate !== rate) {
+      voice.source.playbackRate.setTargetAtTime(rate, ctx.currentTime, 0.04);
+      voice.rate = rate;
+    }
+  }
+
+  function syncLoops() {
+    if (!enabled || ctx?.state !== 'running') return;
+    setLoop('tornado-loop', windLevel, 1);
+    setLoop('party', partyRate ? 0.15 : 0, partyRate);
+  }
+
+  function update(meta) {
+    // Copy scalars even while muted. The simulation reuses its typed array.
+    const water = meta[13];
+    const deltaWater = water - (drowned ?? water);
+    drowned = water;
+    if (!enabled || finished) return;
+
+    // meta[20] is the longest timer. Count live slots for the wind level.
+    windLevel = 0;
+    if (meta[20] > 0) {
+      let count = 0;
+      for (let i = 32; i < 32 + 128 * 3 && count < 6; i += 3) {
+        if (meta[i] & 0x1ff) count++;
+      }
+      windLevel = 0.05 + 0.04 * Math.sqrt(Math.max(1, count));
+    }
+    const parties = meta[8];
+    partyRate = (parties & 0xfff) ? (parties & 0x1000 ? 1.12 : 1) : 0;
+    syncLoops();
+    if (deltaWater >= 6 && ctx?.state === 'running' && ctx.currentTime >= nextSplash) {
+      if (play('splash', Math.min(0.28, 0.16 + (deltaWater - 6) * 0.005))) {
+        nextSplash = ctx.currentTime + 0.5;
+      }
+    }
+  }
+
+  function playTikiParty() {
+    // Start on the cast itself. Subsequent ticks take over the same beat.
+    if (!enabled || finished || partyRate) return;
+    partyRate = 1;
+    syncLoops();
+  }
+
+  function playDeathRay() {
+    if (!enabled || ctx?.state !== 'running' || ctx.currentTime < nextRay) return;
+    if (play('deathray', 0.55)) nextRay = ctx.currentTime + 0.16;
+  }
+
+  function playBlackHoleImplode(charged) {
+    play('void-implode', charged ? 0.97 : 0.78, { rate: vary(charged ? 0.88 : 1, 0.04) });
+  }
+
+  function playPrismRefract() {
+    play('prism', 0.64, { rate: vary(1.03, 0.09) });
+    play('deathray', 0.14, { rate: vary(1.2, 0.05) });
+  }
+
+  function playGravityLens() {
+    play('void-implode', 0.78);
+    play('deathray', 0.48, { pan: -0.14 });
+    play('prism', 0.4, { pan: 0.14 });
+  }
+
+  function tornadoCombo(accent, rate) {
+    play('tornado-cast', 0.6, { pan: -0.12 });
+    play(accent, 0.68, { rate: vary(rate, 0.05), pan: 0.12 });
+  }
+
+  function playIceShatter() {
+    play('ice-shatter', 0.94);
+    play('freeze', 0.24, { rate: vary(0.78, 0.04) });
   }
 
   function playReset() {
     clear();
-    resetSound();
-  }
-  const resetSound = cue(0.08, t => {
-    rush(t, 550, 120, 0.62, 0.53, 0.088);
-    strike(t + 0.09, 85, 0.49, 0.16, 0.013);
-  });
-
-  function playFinalKillSlowMo() {
-    fadeOut();
-    living = -1;
-    finalKillSlowMoSound();
-  }
-  const finalKillSlowMoSound = cue(0.5, t => {
-    // Deep cinematic sub-drop + descending filtered rush for the final-kill slow-mo beat.
-    boom(t, 1.55, 0.78);
-    drum(t, 64, 0.48);
-    rush(t, 560, 68, 1.18, 0.64, 0.016);
-    strike(t + 0.02, 55, 1.35, 0.24, 0.045);
-  }, Infinity, false);
-
-  const playFinalBloodBurst = cue(0.4, (t, p) => {
-    // Visceral wet low-end arterial burst + sub thump for the 3D blood crown eruption.
-    strike(t, 44 * p, 0.92, 0.72, 0.003);
-    pressure(t, 92 * p, 29, 0.56, 0.52, 0.005);
-    rush(t, 520 * p, 118, 0.34, 1.35, 0.004, 0.75, 'lowpass');
-    rush(t + 0.014, 980 * p, 260, 0.26, 0.78, 0.006, 2.4, 'bandpass');
-    rush(t + 0.048, 1620 * p, 410, 0.29, 0.54, 0.014, 3.2, 'bandpass');
-    rush(t + 0.11, 2150 * p, 620, 0.24, 0.34, 0.018, 2.8, 'bandpass');
-    rush(t + 0.18, 340 * p, 110, 0.48, 0.62, 0.03, 1.2, 'lowpass');
-  }, Infinity, false);
-
-  const playTitleSlam = cue(0.4, (t, p) => {
-    // Cinematic deep anvil/sub slam with dark metallic tail when ANNIHILATED slams on screen.
-    boom(t, 0.78 * p, 0.82);
-    pressure(t, 82 * p, 28, 1.45, 0.58, 0.004);
-    drum(t, 58 * p, 0.52);
-    for (const [hz, len, amp, kind] of [
-      [318, 1.35, 0.16, 'triangle'],
-      [477, 1.15, 0.12, 'sawtooth'],
-      [762, 0.92, 0.09, 'triangle'],
-      [1190, 0.65, 0.06, 'sine'],
-    ]) {
-      const osc = ctx.createOscillator();
-      osc.type = kind;
-      osc.frequency.setValueAtTime(hz * p, t);
-      osc.frequency.exponentialRampToValueAtTime(hz * p * 0.96, t + len);
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.Q.value = 5.5;
-      filter.frequency.setValueAtTime(hz * p * 1.4, t);
-      filter.frequency.exponentialRampToValueAtTime(hz * p * 0.72, t + len);
-      osc.connect(filter);
-      envelope(filter, t, len, amp, 0.002);
-      start(osc, t, len);
-    }
-    rush(t + 0.008, 2800 * p, 340, 1.15, 0.28, 0.004, 1.8, 'bandpass');
-  }, Infinity, false);
-
-  function finish(record) {
-    return cue(0.6, t => {
-      fadeOut();
-      // A low drum cadence with a broad, slowly blooming resonance.
-      drum(t, 85, 0.26);
-      if (record) {
-        drum(t + 0.14, 118, 0.16);
-        drum(t + 0.225, 93, 0.19);
-      }
-      const end = t + (record ? 0.42 : 0.26);
-      rush(t, 320, 790, 1.48, 0.38, end - t);
-      boom(end, 1.04, 0.36);
-      strike(end, 82.5, 1.58, 0.16, 0.092);
-      if (record) strike(end, 137.5, 1.86, 0.11, 0.16);
-    }, Infinity);
-  }
-  const playVictory = finish(false);
-  const playTop10Celebration = finish(true);
-
-  // One loop per active element regardless of tile or tornado count.
-  function ambience(layer, t, count, isWind) {
-    if (!count) {
-      if (layer) {
-        try { layer.gain.setTargetAtTime(0, t, 0.026); } catch {}
-        try { layer.source.stop(t + 0.18); } catch {}
-      }
-      return null;
-    }
-    if (!layer) {
-      const { source, filter } = filteredNoise(isWind ? 160 : 350, isWind ? 1.2 : 0, isWind ? 'bandpass' : 'lowpass');
-      const volume = ctx.createGain();
-      volume.gain.value = 0;
-      filter.connect(volume);
-      volume.connect(output());
-      source.playbackRate.value *= isWind ? 0.69 : 0.87;
-      start(source, t);
-      layer = { source, gain: volume.gain, frequency: filter.frequency };
-    }
-    const strength = Math.min(1, Math.sqrt(count / (isWind ? 5 : 190)));
-    const hz = isWind ? 145 + strength * 135 + 52 * Math.sin(t * 2.8) : 310 + strength * 430;
-    layer.frequency.setTargetAtTime(hz, t, 0.1);
-    layer.gain.setTargetAtTime(0.085 + strength * 0.19, t, 0.08);
-    return layer;
+    play('select', 0.24, { rate: 0.76, pan: 0 });
   }
 
-  function party(t, count, electric) {
-    if (!count && !electric) {
-      nextBeat = step = 0;
-      return;
-    }
-    // Look ahead one update. Drop missed beats after backgrounding.
-    const interval = electric ? 0.235 : 0.31;
-    if (!nextBeat || nextBeat < t || rave !== electric) {
-      nextBeat = t;
-      step = 0;
-      rave = electric;
-    }
-    if (nextBeat > t + 0.09) return;
-    if (sources.size < 26) {
-      const level = 0.105 + Math.min(4, count) * 0.014;
-      if (electric) {
-        if (step % 2 === 0) drum(nextBeat, 54, level * 1.65, true);
-        else if (step === 3 || step === 7) drum(nextBeat, 102, level * 0.78, true);
-        else rush(nextBeat, 2100, 1040, 0.092, 0.12, 0.007, 0.8, 'bandpass', undefined, true);
-      } else if (step === 0 || step === 3 || step === 4 || step === 6) {
-        drum(nextBeat, step % 4 === 0 ? 75 : 117, level, true);
-      } else {
-        rush(nextBeat, 1450, 810, 0.12, 0.11, 0.013, 0.8, 'bandpass', undefined, true);
-      }
-    }
-    nextBeat += interval;
-    step = (step + 1) % 8;
+  function finale(key, level = 1, rate = 1) {
+    play(key, level, { rate, pan: 0, finale: true });
   }
 
-  // A single accent for each kind of loss per tick, even for mass kills.
-  function losses(t, water, heat, hit) {
-    if (sources.size >= 23) return;
-    if (water > 0) {
-      rush(t, 410 + random() * 180, 142, 0.23, Math.min(0.46, 0.15 + water * 0.009), 0.022, 0.8, 'bandpass', undefined, true);
-      if (water > 15) rush(t + 0.018, 1430, 690, 0.28, 0.14, 0.046, 0.8, 'bandpass', undefined, true);
-    }
-    if (heat > 0) rush(t + 0.016, 1540, 480, 0.15, Math.min(0.22, 0.07 + heat * 0.004), 0.004, 0.8, 'bandpass', undefined, true);
-    if (hit > 0) rush(t, 290 + random() * 105, 130, 0.145, Math.min(0.57, 0.18 + hit * 0.008), 0.004, 0.8, 'bandpass', undefined, true);
-  }
-
-  function update(meta) {
-    const remaining = meta[3];
-    const water = meta[13], heat = meta[14], hit = meta[15];
-    if (enabled && ctx?.state === 'running') {
-      const t = ctx.currentTime;
-      if (living >= 0 && remaining < living) {
-        losses(t, water - drowned, heat - burned, hit - direct);
-      }
-      wind = ambience(wind, t, remaining ? meta[20] : 0, true);
-      fire = ambience(fire, t, remaining ? meta[17] : 0, false);
-      if (fire && t >= nextSnap && sources.size < 23) {
-        rush(t, 910 + random() * 1850, 420, 0.072, 0.11, 0.002, 0.8, 'bandpass', undefined, true);
-        nextSnap = t + 0.07 + random() * 0.22;
-      }
-      const parties = remaining ? meta[8] : 0;
-      party(t, parties & 0xfff, Boolean(parties & 0x1000));
-    }
-    // Copy scalars even while muted. The simulation reuses its typed array.
-    living = remaining;
-    drowned = water;
-    burned = heat;
-    direct = hit;
+  function finish(key, level) {
+    // The simulation can retain active timers throughout the end sequence.
+    finished = true;
+    windLevel = partyRate = 0;
+    for (const voice of loops.values()) fade(voice, 0.28);
+    finale(key, level);
   }
 
   return {
     isEnabled: () => enabled, setEnabled, update, clear,
-    playMeteorLaunch, playMeteorImpact, playLightning, playFreeze, playVortex,
-    playBlackHole, playBlackHoleImplode, playDeathRay, playPrismRefract, playGravityLens,
-    playFirestorm, playTikiParty, playReset, playFirenado, playThundernado,
-    playBlizzardnado, playVolcanoEruption, playIceShatter, playRaveDrop,
-    playSteamQuench, playFinalKillSlowMo, playFinalBloodBurst, playTitleSlam,
-    playVictory, playTop10Celebration, playSelectPower,
+    playMeteorLaunch: () => { play('meteor-launch', 0.56); },
+    playMeteorImpact: () => { play('meteor-impact', 0.86); },
+    playLightning: () => { play('lightning', 0.8); },
+    playFreeze: () => { play('freeze', 0.69); },
+    playVortex: () => { play('tornado-cast', 0.66); },
+    playBlackHole: () => { play('void-open', 0.79); },
+    playBlackHoleImplode, playDeathRay, playPrismRefract, playGravityLens,
+    playFirestorm: () => { play('firestorm', 0.7); },
+    playTikiParty, playReset,
+    playFirenado: () => tornadoCombo('firestorm', 0.89),
+    playThundernado: () => tornadoCombo('lightning', 1),
+    playBlizzardnado: () => tornadoCombo('freeze', 1),
+    playVolcanoEruption: () => { play('volcano', 0.94); },
+    playIceShatter,
+    playRaveDrop: () => { play('rave-drop', 0.89); },
+    playSteamQuench: () => { play('steam', 0.64); },
+    playFinalKillSlowMo: () => finish('slowmo-drop', 0.94),
+    playFinalBloodBurst: () => finale('blood-burst'),
+    playTitleSlam: () => finale('title-slam'),
+    playVictory: () => finish('victory', 0.89),
+    playTop10Celebration() {
+      finish('victory', 1);
+      finale('prism', 0.25, 1.08);
+    },
+    playSelectPower: () => { play('select', 0.22, { pan: 0 }); },
   };
 }

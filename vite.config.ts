@@ -32,6 +32,7 @@ function copyWebAssets() {
         "js/vfx",
         "js/audio/battle-audio.js",
         "js/ui",
+        "sfx",
       ];
       for (const rel of entries) {
         cpSync(resolve(webDir, rel), resolve(assetsDir, rel), { recursive: true });
@@ -58,6 +59,8 @@ function copyWebAssets() {
           "  Cache-Control: public, max-age=300",
           "/styles/*",
           "  Cache-Control: public, max-age=300",
+          "/sfx/*",
+          "  Cache-Control: public, max-age=86400",
           "",
         ].join("\n"),
       );
