@@ -144,10 +144,7 @@ function renderBloodBrandBar({ withClose = false, closeId = '' } = {}) {
   return `
     <div class="pb-blood-brand">
       <span class="pb-blood-lockup">${BLOOD_DROP_SVG}<span class="pb-blood-word">BLOODBATH</span></span>
-      <span class="pb-brand-right">
-        <span class="pb-hatched-bar" aria-hidden="true"></span>
-        ${closeHtml}
-      </span>
+      ${closeHtml ? `<span class="pb-brand-right">${closeHtml}</span>` : ''}
     </div>
   `;
 }

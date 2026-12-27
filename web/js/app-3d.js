@@ -48,7 +48,7 @@ import { createBattleAudio } from './audio/battle-audio.js?v=79';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=77';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=68';
 import { createAnnihilatedFx } from './ui/annihilated-fx.js?v=75';
-import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=77';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=80';
 
 const TITLE_START_MS = 2350;
 const POWER_RADIUS = {

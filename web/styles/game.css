@@ -1732,22 +1732,6 @@ canvas {
   gap: 8px;
   flex-shrink: 0;
 }
-.pb-hatched-bar {
-  width: 78px;
-  height: 9px;
-  border: 1px solid rgba(225, 29, 56, 0.38);
-  background:
-    linear-gradient(90deg, #e11d38 0%, #e11d38 58%, transparent 58%),
-    repeating-linear-gradient(
-      -55deg,
-      rgba(225, 29, 56, 0.45) 0px,
-      rgba(225, 29, 56, 0.45) 2px,
-      transparent 2px,
-      transparent 5px
-    );
-  filter: url(#bs-ink-sm);
-  flex-shrink: 0;
-}
 
 .pb-modal-head {
   display: flex;
@@ -2556,9 +2540,6 @@ body.is-finishing #power-dock-host .pd3d-dock {
   }
   .pb-modal-card {
     padding: 15px 14px 14px;
-  }
-  .pb-hatched-bar {
-    width: 44px;
   }
 }
 @media (max-height: 500px) {
