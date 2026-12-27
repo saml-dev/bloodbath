@@ -1,4 +1,4 @@
-import { VOLCANO_GLSL } from '../models/volcano-model.js?v=56';
+import { VOLCANO_GLSL } from '../models/volcano-model.js?v=64';
 
 // Terrain-hugging 3D ground targeting reticle for Polis powers.
 // Pure WebGL2, zero external dependencies.

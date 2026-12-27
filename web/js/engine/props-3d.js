@@ -1,4 +1,4 @@
-import { MAGMA_Y } from '../models/volcano-model.js?v=56';
+import { MAGMA_Y, CRATER_DEPTH, FLOOR_SCALE } from '../models/volcano-model.js?v=64';
 
 /**
  * Instanced WebGL2 3D world-prop renderer for POLIS 3D Studio.
@@ -73,6 +73,9 @@ layout(location = 5) in vec4 aInstRotPhaseFx; // yaw, phase, fx, extra
 layout(location = 6) in vec3 aInstTint;
 
 uniform mat4 uVP;
+uniform vec3 uEye;
+uniform float uDrain;
+uniform vec4 uShot; // last kill xz, horizontal direction toward the lens
 uniform float uTime;
 uniform int uAnimMode; // 0 = land, 1 = sailboat, 2 = cloud
 
@@ -100,6 +103,14 @@ void main() {
 
   vec3 instPos = aInstPosScale.xyz;
   float scale = aInstPosScale.w;
+  // Clear foreground scenery along the final dolly, keeping the ground
+  // and the caldera intact. The normal camera has no shot direction.
+  if (uAnimMode == ${ANIM_LAND} && dot(uShot.zw, uShot.zw) > 0.5) {
+    vec2 delta = instPos.xz - uShot.xy;
+    float along = clamp(dot(delta, uShot.zw), 0.0, 13.0);
+    float gap = length(delta - along * uShot.zw);
+    scale *= smoothstep(1.45, 2.65, gap);
+  }
   float yaw = aInstRotPhaseFx.x;
   float phase = aInstRotPhaseFx.y;
   float fx = aInstRotPhaseFx.z;
@@ -163,6 +174,9 @@ void main() {
     pos.y += heave;
     nrm = rotX(nrm, cp, sp);
     nrm = rotZ(nrm, cr, sr);
+  } else if (uAnimMode == ${ANIM_VOLCANO} && isEmissive > 0.5) {
+    pos.y -= uDrain * ${CRATER_DEPTH};
+    pos.xz *= mix(1.0, ${FLOOR_SCALE}, uDrain);
   } else if (uAnimMode == ${ANIM_CLOUD}) {
     // Cloud: soft gentle breathing puff
     float puff = 1.0 + sin(uTime * 0.45 + phase) * 0.025;
@@ -198,6 +212,14 @@ void main() {
   vFx = fx;
 
   gl_Position = uVP * vec4(worldPos, 1.0);
+  // Terrain can reach 15.84 under the mouth. Compress the pit's depth
+  // buffer range into the gap above it, preserving screen XY and depth
+  // order by moving clip Z in proportion to depth below the pool plane.
+  if (uAnimMode == ${ANIM_VOLCANO} && aPartId >= 8.0 && aPartId <= 9.0
+      && worldPos.y < ${MAGMA_Y} && uEye.y > ${MAGMA_Y}) {
+    float eyeZ = (uVP * vec4(uEye, 1.0)).z;
+    gl_Position.z += eyeZ * 0.95 * (${MAGMA_Y} - worldPos.y) / (uEye.y - ${MAGMA_Y});
+  }
 }
 `;
 
@@ -207,6 +229,7 @@ precision highp int;
 
 uniform vec3 uEye;
 uniform float uHeat;
+uniform float uDrain;
 uniform float uTime;
 uniform int uAnimMode;
 
@@ -242,6 +265,15 @@ void main() {
   } else if (uAnimMode == ${ANIM_VOLCANO} && vPartId > 7.5) {
     vec2 p = vWorldPos.xz;
     float y = vWorldPos.y - ${MAGMA_Y};
+    // At grazing angles, clip buried faces outside the mouth's footprint.
+    if (vPartId < 9.5 && y < 0.0) {
+      if (uEye.y <= ${MAGMA_Y}) discard;
+      vec2 opening = p - y * (uEye.xz - p) / (uEye.y - vWorldPos.y);
+      if (length(opening) > 3.81) discard;
+    }
+    float sun = max(dot(N, SUN_DIR), 0.0);
+    vec3 light = SKY_FILL * (0.32 + 0.15 * N.y) + SUN_COL * sun * 0.78;
+    vec3 cold;
     float pulse = 0.94 + 0.06 * sin(uTime * 3.6 + dot(p, vec2(1.5, 0.8)));
     if (vPartId < 8.5) {
       // Drifting crust breaks into bright channels over the molten pool.
@@ -252,15 +284,21 @@ void main() {
       col = mix(vec3(0.66, 0.036, 0.018), vec3(1.35, 0.32, 0.012), smoothstep(0.0, 0.56, heat));
       col += vec3(0.2, 0.56, 0.16) * smoothstep(0.52, 1.0, heat);
       col *= pulse * vec3(sqrt(uHeat), uHeat, uHeat);
+      float ash = 0.065 + 0.012 * sin(p.x * 5.0 + cos(p.y * 6.0)) * cos(p.y * 4.0);
+      cold = light * ash * (1.0 - 0.42 * smoothstep(0.8, 2.1, length(p)));
     } else if (vPartId < 9.5) {
       // The walls face inward. Only the lower facets catch strong light from below.
-      float bounce = exp(-max(y, 0.0) * 1.62) * (0.75 + N.y * 0.65);
-      col = vColor * (0.58 + 0.36 * max(dot(N, SUN_DIR), 0.0));
+      float bounce = exp(-max(y + uDrain * ${CRATER_DEPTH}, 0.0) * 1.62) * (0.75 + N.y * 0.65);
+      col = vColor * (0.58 + 0.36 * sun);
       col += vec3(1.35, 0.25, 0.025) * bounce * pulse * uHeat;
+      float sky = smoothstep(-${CRATER_DEPTH}, 2.6, y);
+      cold = vec3(0.027, 0.031, 0.045) + light * (0.035 + 0.19 * sky) * (0.5 + 3.0 * vColor.r);
     } else {
       float flow = 0.82 + 0.18 * sin(y * 3.0 + uTime * 4.0 + p.x);
       col = vColor * vec3(1.3, flow, 1.0) * pulse * uHeat;
+      cold = vec3(0.105, 0.11, 0.14) * light * vColor.r;
     }
+    col = mix(col, cold, uDrain);
   } else if (isEmissive > 0.5) {
     // Warm cozy glowing windows, hearth lights, and watchtower braziers
     col = vColor * 1.28 + vec3(0.12, 0.06, 0.01);
@@ -278,6 +316,10 @@ void main() {
 
     vec3 lighting = hemi * 0.52 + SUN_COL * wrapDiff * 0.88;
     col = vColor * lighting + RIM_COL * rim + SUN_COL * spec;
+    if (uAnimMode == ${ANIM_VOLCANO}) {
+      float soot = smoothstep(15.8, 18.0, vWorldPos.y) * uDrain;
+      col = mix(col, vec3(0.54, 0.55, 0.59) * vColor.r * lighting + RIM_COL * rim, soot);
+    }
 
     // Subtle tile status tinting: frozen frost glaze or active fire warmth
     if (vFx < -0.05) {
@@ -521,10 +563,12 @@ export function createProps3D(gl, models) {
 
   const program = createProgram(gl, VERT_SRC, FRAG_SRC);
   const uVP = gl.getUniformLocation(program, 'uVP');
+  const uShot = gl.getUniformLocation(program, 'uShot');
   const uEye = gl.getUniformLocation(program, 'uEye');
   const uTime = gl.getUniformLocation(program, 'uTime');
   const uAnimMode = gl.getUniformLocation(program, 'uAnimMode');
   const uHeat = gl.getUniformLocation(program, 'uHeat');
+  const uDrain = gl.getUniformLocation(program, 'uDrain');
 
   const batches = {
     volcano: createPropBatch(gl, m.volcano, 1, ANIM_VOLCANO),
@@ -542,7 +586,8 @@ export function createProps3D(gl, models) {
   // The cone never moves or changes topology across resets and replays.
   pushInstance(batches.volcano, 0, 0, 0, 1, 0, 0, 0, 0, OWNER_COLORS[0]);
   uploadBatch(gl, batches.volcano);
-  let eruptionTime = null;
+  let eruptionAge = 0;
+  let prevRenderTime = null;
   let partyList = [];
   function setPartyTotems(list) {
     partyList = Array.isArray(list) ? list : [];
@@ -848,7 +893,7 @@ export function createProps3D(gl, models) {
     gl.drawArraysInstanced(gl.TRIANGLES, 0, batch.vertexCount, batch.count);
   }
 
-  function render(vp, eye, timeSec, volcanoSpent = false) {
+  function render(vp, eye, timeSec, volcanoSpent = false, shot = null) {
     if (!vp) return;
     const t = Number.isFinite(timeSec) ? timeSec : 0;
     const ex = eye ? eye[0] : 0;
@@ -868,11 +913,21 @@ export function createProps3D(gl, models) {
     gl.useProgram(program);
     gl.uniformMatrix4fv(uVP, false, vp);
     gl.uniform3f(uEye, ex, ey, ez);
+    if (shot) gl.uniform4f(uShot, shot.wx, shot.wz, Math.sin(shot.yaw), Math.cos(shot.yaw));
+    else gl.uniform4f(uShot, 0, 0, 0, 0);
     gl.uniform1f(uTime, t);
-    if (!volcanoSpent) eruptionTime = null;
-    else if (eruptionTime === null) eruptionTime = t;
-    const heat = volcanoSpent ? 0.60 + 1.15 * Math.exp(-(t - eruptionTime) * 0.8) : 1.0;
-    gl.uniform1f(uHeat, heat);
+    if (!volcanoSpent) {
+      eruptionAge = 0;
+    } else if (Number.isFinite(timeSec) && prevRenderTime !== null) {
+      eruptionAge += Math.max(0, t - prevRenderTime);
+    }
+    if (Number.isFinite(timeSec)) prevRenderTime = t;
+    // Follow the scene clock through pauses and slow motion. Keep the pool
+    // high for the bomb volley, then ease it down as the glow dies out.
+    const age = volcanoSpent ? eruptionAge : 0;
+    const drain = clamp((age - 1.2) / 1.8, 0, 1);
+    gl.uniform1f(uDrain, drain * drain * (3 - 2 * drain));
+    gl.uniform1f(uHeat, volcanoSpent ? 1 + 1.15 * Math.max(0, 1 - age / 1.5) : 1);
     drawBatch(batches.volcano);
 
     for (let i = 0; i < landBatchList.length; i++) {

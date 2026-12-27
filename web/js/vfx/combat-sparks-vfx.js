@@ -294,6 +294,7 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
   // Defensive fallback if WebGL2 context is unavailable
   const noop = {
     sampleSim() {},
+    finalBurst() {},
     update() {},
     render() {},
     reset() {},
@@ -535,6 +536,20 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     }
   }
 
+  // Guarantee a burst even if the regular per-tick death budget was
+  // exhausted. Spread the initial spray out so it reads in bullet time.
+  function finalBurst(wx, wy, wz) {
+    for (let i = 0; i < 26; i++) {
+      const a = i * 2.4;
+      const radius = 0.25 + rand() * 0.82;
+      const speed = 4 + rand() * 9;
+      emit(wx + radius * Math.cos(a), wy + rand() * 1.1 - 0.25, wz + radius * Math.sin(a),
+        Math.cos(a) * speed, 2 + rand() * 9, Math.sin(a) * speed,
+        wy - 0.52, 0.4 + rand() * 0.25, 0.08 + rand() * 0.14,
+        -18, 1.8, a, 2, 0, 0.72 + rand() * 0.26, 0.02, 0.1, KIND_PUFF, rand());
+    }
+  }
+
   function spawnClashSparks(wx, terrainY, wz, dirX, dirZ) {
     const clashY = terrainY + 0.58;
     // Offset slightly toward sword hand / facing direction if velocity is available
@@ -638,7 +653,7 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
         const ax = agentsFloat[base + A_X];
         const ay = agentsFloat[base + A_Y];
         if (ax >= 0 && ax <= GRID_SIZE && ay >= 0 && ay <= GRID_SIZE) {
-          if (typeof onDeath === 'function') onDeath(ax, ay);
+          if (typeof onDeath === 'function') onDeath(ax, ay, base);
           if (deathBursts < MAX_DEATH_BURSTS_PER_SAMPLE) {
             const terrainY = sampleTerrainY(gridFloat, ax, ay);
             spawnDeathPop((ax - WORLD_HALF) * WORLD_SCALE, terrainY, (ay - WORLD_HALF) * WORLD_SCALE);
@@ -899,6 +914,7 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
 
   return {
     sampleSim,
+    finalBurst,
     update,
     render,
     reset,

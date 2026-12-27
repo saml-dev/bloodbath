@@ -1,4 +1,4 @@
-import { VOLCANO_GLSL } from '../models/volcano-model.js?v=56';
+import { VOLCANO_GLSL } from '../models/volcano-model.js?v=64';
 
 /**
  * POLIS 3D Studio — 10,000-Instance 3D Articulated Sword-and-Shield Warrior Renderer

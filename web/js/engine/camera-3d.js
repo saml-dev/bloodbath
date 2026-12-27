@@ -256,7 +256,7 @@ export function createCamera3D(canvas, options = {}) {
   };
 
   const onPointerDown = (e) => {
-    if (!e || e.pointerId === undefined) return;
+    if (shot || !e || e.pointerId === undefined) return;
     lastInteractTime = nowMs();
     if (onHover && e.pointerType !== 'mouse') onHover(null, null);
 
@@ -453,6 +453,7 @@ export function createCamera3D(canvas, options = {}) {
   const onWheel = (e) => {
     if (!e) return;
     e.preventDefault();
+    if (shot) return;
     lastInteractTime = nowMs();
 
     let delta = e.deltaY;
@@ -511,8 +512,48 @@ export function createCamera3D(canvas, options = {}) {
     state.autoOrbit = Boolean(enabled);
   }
 
+  // A short, wall-clock camera move independent of the simulation and normal
+  // input damping. Start at the rendered height (including caldera lift).
+  let shot = null;
+  function beginShot({ wx, wy, wz }, yaw, startedAt) {
+    const saved = {
+      targetYaw: state.targetYaw, targetPitch: state.targetPitch, targetDist: state.targetDist,
+      targetTx: state.targetTx, targetTy: state.targetTy, targetTz: state.targetTz,
+      autoOrbit: state.autoOrbit,
+    };
+    shot = { startedAt, yaw: state.yaw, pitch: state.pitch, dist: state.dist,
+      tx: state.tx, ty: targetVec[1], tz: state.tz };
+    activePointers.clear();
+    tapCandidate = dragMode = null;
+    Object.assign(state, {
+      targetYaw: yaw, targetPitch: 0.40, targetDist: Math.min(20, state.dist),
+      targetTx: wx, targetTy: wy, targetTz: wz,
+      velYaw: 0, velPitch: 0, velTx: 0, velTz: 0, isDragging: false, autoOrbit: false,
+    });
+    return saved;
+  }
+
+  function endShot(saved) {
+    shot = null;
+    Object.assign(state, saved, { shake: 0 });
+  }
+
   function update(dtRaw, shakeAmt = 0) {
     const dt = clamp(finiteOr(dtRaw, 1 / 60), 0.0, 0.1);
+
+    if (shot) {
+      const u = clamp((nowMs() - shot.startedAt) / 520, 0, 1);
+      const t = 1 - (1 - u) ** 4 * (1 + 4 * u);
+      state.yaw = shot.yaw + (state.targetYaw - shot.yaw) * t;
+      state.pitch = shot.pitch + (state.targetPitch - shot.pitch) * t;
+      state.dist = shot.dist + (state.targetDist - shot.dist) * t;
+      state.tx = shot.tx + (state.targetTx - shot.tx) * t;
+      state.ty = shot.ty + (state.targetTy - shot.ty) * t;
+      state.tz = shot.tz + (state.targetTz - shot.tz) * t;
+      state.shake = 0.65 * (1 - t);
+      state.shakePhase += dt * 42;
+      return;
+    }
 
     if (!state.isDragging) {
       // Smooth inertia decay after flick/drag release
@@ -599,7 +640,7 @@ export function createCamera3D(canvas, options = {}) {
     const lift = (finiteOr(options?.summitY, state.ty) - state.ty)
       * close * close * (3 - 2 * close) * central * central * (3 - 2 * central);
     let tx = state.tx;
-    let ty = state.ty + lift;
+    let ty = state.ty + (shot ? 0 : lift);
     let tz = state.tz;
 
     let ex = tx + state.dist * cosP * sinY;
@@ -679,6 +720,8 @@ export function createCamera3D(canvas, options = {}) {
     update,
     getMatrices,
     reset,
+    beginShot,
+    endShot,
     focusPoint,
     setAutoOrbit,
     destroy,

@@ -30,7 +30,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles/game.css?v=62" />
+  <link rel="stylesheet" href="./styles/game.css?v=64" />
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
@@ -51,9 +51,9 @@
   </div>
   <canvas id="fx-canvas"></canvas>
 
-  <!-- Slow-Mo Final Kill Stamp Overlay -->
+  <!-- Final kill title -->
   <div id="finish-banner" class="pb-finish-banner" aria-hidden="true">
-    <div class="pb-finish-stamp">ANNIHILATED</div>
+    <canvas role="img" aria-label="ANNIHILATED"></canvas>
     <div class="pb-finish-time" id="finish-banner-time">0.00s</div>
   </div>
 
@@ -86,6 +86,6 @@
   <!-- Tactile Vector-Icon Bottom Power Dock -->
   <div id="power-dock-host"></div>
 
-  <script type="module" src="./js/app-3d.js?v=61"></script>
+  <script type="module" src="./js/app-3d.js?v=64"></script>
 </body>
 </html>

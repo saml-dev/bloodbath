@@ -4,7 +4,7 @@
  * elemental combos (Firenado, Thunder Tornado, Blizzardnado, Volcano Eruption, Ice Shatter,
  * Electric Tiki Rave), a hidden Top-10 global speedrun leaderboard, and MASSIVE Top-10 celebrations!
  */
-import { loadBattleWasm } from './wasm-battle-bridge.js';
+import { loadBattleWasm, AGENT_STRIDE, NUM_AGENTS } from './wasm-battle-bridge.js';
 import {
   WORLD_SCALE,
   HEIGHT_SCALE,
@@ -19,7 +19,7 @@ import { buildTikiTotemGeometry } from './models/tiki-totem-model.js';
 import { buildCottageGeometry } from './models/cottage-model.js';
 import { buildPineTreeGeometry } from './models/pine-tree-model.js';
 import { buildOakTreeGeometry } from './models/oak-tree-model.js';
-import { buildVolcanoGeometry, createVolcanoSurface, VOLCANO_ORIGIN } from './models/volcano-model.js?v=56';
+import { buildVolcanoGeometry, createVolcanoSurface, VOLCANO_ORIGIN } from './models/volcano-model.js?v=64';
 import { buildRockGeometry } from './models/rock-cliff-model.js';
 import { buildSailboatGeometry } from './models/dock-boat-model.js';
 import { buildCloudGeometry } from './models/cloud-model.js';
@@ -29,9 +29,9 @@ import { buildBannerGeometry } from './models/banner-flag-model.js';
 
 import { createTerrain3D } from './engine/terrain-3d.js?v=56';
 import { createWaterSky3D } from './engine/water-sky-3d.js';
-import { createWarriors3D } from './engine/warriors-3d.js?v=56';
-import { createProps3D } from './engine/props-3d.js?v=56';
-import { createCamera3D } from './engine/camera-3d.js?v=56';
+import { createWarriors3D } from './engine/warriors-3d.js?v=64';
+import { createProps3D } from './engine/props-3d.js?v=64';
+import { createCamera3D } from './engine/camera-3d.js?v=64';
 
 import { createMeteorVfx } from './vfx/meteor-vfx.js?v=49';
 import { createVortexVfx } from './vfx/vortex-vfx.js?v=26';
@@ -39,15 +39,16 @@ import { createLightningVfx } from './vfx/lightning-vfx.js?v=30';
 import { createFreezeVfx } from './vfx/freeze-vfx.js';
 import { createFirestormVfx } from './vfx/firestorm-vfx.js?v=56';
 import { createReinforceVfx } from './vfx/reinforce-vfx.js';
-import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=56';
-import { createTargetReticle } from './vfx/target-reticle.js?v=56';
+import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=64';
+import { createTargetReticle } from './vfx/target-reticle.js?v=64';
 
 import { createBattleAudio } from './audio/battle-audio.js?v=60';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=60';
+import { createAnnihilatedFx } from './ui/annihilated-fx.js?v=64';
 import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=60';
 
-const NUM_AGENTS = 10000;
+const TITLE_START_MS = 600;
 const POWER_RADIUS = {
   1: 4.5,  // Spawn islanders
   2: 6.5,  // Lightning zap
@@ -212,8 +213,7 @@ async function main() {
   const resetBtn = document.getElementById('btn-reset-island');
   const worldKillLayer = document.getElementById('world-kill-layer');
   const techStats = document.getElementById('tech-stats');
-  const finishBannerEl = document.getElementById('finish-banner');
-  const finishBannerTimeEl = document.getElementById('finish-banner-time');
+  const title = createAnnihilatedFx(document.getElementById('finish-banner'));
 
   // Speedrun 10,000 -> 0 Run State & Zero-Lag Local Telemetry Collector
   const POWER_METRIC_KEY = {
@@ -246,12 +246,13 @@ async function main() {
   let replayState = null; // active Top-10 replay playback state
   let finishState = null; // active slow-mo finale state
   let finishSavedCam = null; // preserved across reveal so Play Again / Replay restores framing
-  let lastDeathGx = 32;
-  let lastDeathGy = 32;
-  let hasLastDeath = false;
+  const lastVictim = new Float32Array(AGENT_STRIDE);
+  let hasVictim = false;
+  window.__previewAnnihilated = (styleIndex) => {
+    if (!finishState) title.preview(styleIndex, formatRunTime(runFinalMs || 18370));
+  };
   let slowMoScale = 1.0;
   let worldTimeSec = 0;
-  let finishShakePulse = 0;
   let localResetSeq = 0;
   const volcanoVolleys = [];
   const MAX_RECORDED_MOVES = 600;
@@ -504,7 +505,7 @@ async function main() {
   function startReplay(entry, replay, speed = 1) {
     if (!replay || !Array.isArray(replay.moves) || replay.moves.length === 0) return;
     localResetSeq += 1;
-    clearFinishSequence(true);
+    clearFinishSequence();
     volcanoVolleys.length = 0;
     meteorVfx.reset();
     vortexSmoothArr.fill(0);
@@ -993,25 +994,35 @@ async function main() {
     }
   }
 
-  function clearFinishSequence(restoreCam = false) {
-    if (restoreCam && finishSavedCam) {
-      const s = finishSavedCam;
-      camera.state.targetDist = s.dist;
-      camera.state.targetPitch = s.pitch;
-      camera.state.targetTx = s.tx;
-      camera.state.targetTz = s.tz;
-    }
+  function clearFinishSequence() {
+    if (finishSavedCam) camera.endShot(finishSavedCam);
     finishSavedCam = null;
     finishState = null;
     slowMoScale = 1.0;
-    finishShakePulse = 0;
-    hasLastDeath = false;
+    hasVictim = false;
     document.body.classList.remove('is-finishing');
-    if (finishBannerEl) {
-      finishBannerEl.classList.remove('is-active', 'is-exiting');
-      finishBannerEl.setAttribute('aria-hidden', 'true');
-    }
+    title.hide();
     celebrationFx.releaseSlowMo();
+  }
+
+  // Prefer the player's current heading, unless the volcano or a hillside
+  // would stand between the lens and the islander at the low final pitch.
+  function killHeading({ wx, wy, wz }) {
+    const yaw = camera.state.yaw;
+    for (const turn of [0, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8, 2.4, -2.4, Math.PI]) {
+      const angle = yaw + turn;
+      let clear = true;
+      for (let d = 1; d <= 19; d++) {
+        const gx = (wx + d * Math.sin(angle)) / WORLD_SCALE + 32;
+        const gy = (wz + d * Math.cos(angle)) / WORLD_SCALE + 32;
+        if (worldCoordsForGrid(gx, gy).wy > wy + d * Math.tan(0.40) - 0.24) {
+          clear = false;
+          break;
+        }
+      }
+      if (clear) return angle;
+    }
+    return yaw;
   }
 
   function startFinishSequence(finalMs, powersUsed, replayPayload, runToken) {
@@ -1020,57 +1031,33 @@ async function main() {
     hoverHit = null;
     if (leaderboard.isOpen()) leaderboard.close();
 
-    // Project the final dying villager onto #fx-canvas for the crimson shockwave origin
-    const gx = hasLastDeath ? lastDeathGx : 32;
-    const gy = hasLastDeath ? lastDeathGy : 32;
-    const killPos = worldCoordsForGrid(gx, gy);
-    let fxX = fxCanvas.width * 0.5;
-    let fxY = fxCanvas.height * 0.48;
-    if (lastMatrices) {
-      const p = projectPoint(lastMatrices.viewProj, killPos.wx, killPos.wy + 1.5, killPos.wz, viewW, viewH);
-      if (p && p.w > 1e-4) {
-        fxX = p.x * dpr;
-        fxY = p.y * dpr;
-      }
+    const startedAt = performance.now();
+    const killPos = hasVictim ? worldCoordsForGrid(lastVictim[0], lastVictim[1]) : worldCoordsForGrid(32, 32);
+    killPos.wy += 0.55; // center of the model and arterial burst
+    killPos.yaw = killHeading(killPos);
+    finishSavedCam = camera.beginShot(killPos, killPos.yaw, startedAt);
+    slowMoScale = 0.03;
+    // Hold just the final islander's render instance through the dolly.
+    // The simulation, score and replay have already finished.
+    if (hasVictim) {
+      lastVictim[5] = 4; // tumbling
+      lastVictim[6] = 1;
+      islanders.syncAgents(lastVictim, 1);
     }
-
-    const savedCam = {
-      dist: camera.state.targetDist,
-      pitch: camera.state.targetPitch,
-      tx: camera.state.targetTx,
-      tz: camera.state.targetTz,
-    };
-    finishSavedCam = savedCam;
-
-    // Subtle heroic push-in toward the final kill while keeping the blood-soaked island framed
-    camera.state.targetDist = Math.max(42, Math.min(savedCam.dist * 0.82, 82));
-    camera.state.targetPitch = Math.max(0.46, savedCam.pitch - 0.14);
-    camera.state.targetTx = savedCam.tx + (killPos.wx - savedCam.tx) * 0.42;
-    camera.state.targetTz = savedCam.tz + (killPos.wz - savedCam.tz) * 0.42;
-    camera.setAutoOrbit(true);
-    finishShakePulse = 0.85;
-
+    clearWorldKillPoppers();
     audio.playFinalKillSlowMo();
-    celebrationFx.launchSlowMoKill(fxX, fxY);
-
     document.body.classList.add('is-finishing');
-    if (finishBannerTimeEl) finishBannerTimeEl.textContent = formatRunTime(finalMs);
-    if (finishBannerEl) {
-      finishBannerEl.classList.remove('is-exiting');
-      finishBannerEl.setAttribute('aria-hidden', 'false');
-      // Force transition start from resting scale on next frame
-      void finishBannerEl.offsetWidth;
-      finishBannerEl.classList.add('is-active');
-    }
+    title.hide();
 
     const state = {
-      seq,
-      startedAt: performance.now(),
-      minMs: 2120,
+      startedAt,
+      killPos,
+      burst: false,
+      titleShown: false,
+      minMs: 2330,
       maxWaitMs: 4200,
       prepared: null,
       settled: false,
-      exiting: false,
       timedOut: false,
       fallbackFinalMs: finalMs,
       powersUsed,
@@ -1086,7 +1073,8 @@ async function main() {
         state.settled = true;
         if (prepared?.finalTimeMs && Number.isFinite(prepared.finalTimeMs)) {
           const formatted = formatRunTime(prepared.finalTimeMs);
-          if (finishBannerTimeEl) finishBannerTimeEl.textContent = formatted;
+          runFinalMs = prepared.finalTimeMs;
+          if (state.titleShown) title.setTime(formatted);
           if (timerEl) timerEl.textContent = formatted;
         }
         return;
@@ -1106,12 +1094,13 @@ async function main() {
     if (!prepared) state.timedOut = true;
     finishState = null;
     runState = 'done';
-    document.body.classList.remove('is-finishing');
-    if (finishBannerEl) {
-      finishBannerEl.classList.remove('is-active', 'is-exiting');
-      finishBannerEl.setAttribute('aria-hidden', 'true');
+    if (finishSavedCam) {
+      camera.endShot(finishSavedCam);
+      finishSavedCam = null;
     }
-    celebrationFx.releaseSlowMo();
+    document.body.classList.remove('is-finishing');
+    title.fadeOut();
+    celebrationFx.stop();
 
     const toPresent = prepared || leaderboard.buildTimeoutFallback(
       state.fallbackFinalMs,
@@ -1128,7 +1117,7 @@ async function main() {
 
   function resetIslandRun() {
     localResetSeq += 1;
-    clearFinishSequence(true);
+    clearFinishSequence();
     celebrationFx.stop();
     volcanoVolleys.length = 0;
     meteorVfx.reset();
@@ -1412,19 +1401,36 @@ async function main() {
       } else {
         slowMoScale = 0.22 + Math.min(1, (elapsed - 1700) / 420) * 0.14;
       }
-      if (!finishState.exiting && finishState.settled && elapsed >= finishState.minMs - 200) {
-        finishState.exiting = true;
-        finishBannerEl?.classList.add('is-exiting');
+      if (!finishState.burst && elapsed >= 455) {
+        finishState.burst = true;
+        islanders.syncAgents(sim.views().agents, NUM_AGENTS);
+        const { wx, wy, wz } = finishState.killPos;
+        popSparks.finalBurst(wx, wy, wz);
+        const point = lastMatrices ? projectPoint(lastMatrices.viewProj, wx, wy, wz, viewW, viewH) : null;
+        if (point && point.w > 1e-4) {
+          celebrationFx.launchSlowMoKill(point.x * dpr, point.y * dpr);
+        } else {
+          celebrationFx.launchSlowMoKill();
+        }
+      }
+      if (!finishState.titleShown && elapsed >= TITLE_START_MS) {
+        finishState.titleShown = true;
+        title.show(formatRunTime(runFinalMs));
       }
       if (elapsed >= finishState.minMs && (finishState.settled || elapsed >= finishState.maxWaitMs)) {
         revealFinishedRun(finishState);
+      } else if (elapsed > TITLE_START_MS + 230) {
+        // The opaque title now covers the entire world. Leave GPU time
+        // for the liquid animation, including on high-density displays.
+        requestAnimationFrame(frame);
+        return;
       }
     } else if (slowMoScale < 0.999) {
       slowMoScale += (1.0 - slowMoScale) * Math.min(1, dt * 5.5);
       if (slowMoScale > 0.998) slowMoScale = 1.0;
     }
 
-    const sceneDt = dt * slowMoScale;
+    let sceneDt = dt * slowMoScale;
     worldTimeSec += sceneDt;
     const timeSec = worldTimeSec;
 
@@ -1445,6 +1451,23 @@ async function main() {
         }
         sim.step();
         stepped = true;
+        if (!replayState && runState === 'running') {
+          const { agents, meta, grid } = sim.views();
+          if (meta[3] === 0) break;
+          // Consume the first tick of a two-step frame separately so a death
+          // on that tick can't be mistaken for the kill on the second tick.
+          if (steps > 0) popSparks.sampleSim(agents, NUM_AGENTS, grid, (x, y) => terrain.addBloodSplat(x, y, 14));
+          if (meta[3] <= 3) {
+            // Capture even an intermediate tick on a slow frame. Edge and
+            // drowning deaths can disappear without a valid spark position.
+            for (let base = agents.length - AGENT_STRIDE; base >= 0; base -= AGENT_STRIDE) {
+              if (agents[base + 6] <= 0.5) continue;
+              lastVictim.set(agents.subarray(base, base + AGENT_STRIDE));
+              hasVictim = true;
+              break;
+            }
+          }
+        }
         if (replayState && !replayState.done) {
           const mNow = sim.views().meta;
           const cRaw = mNow[28] >>> 0;
@@ -1495,13 +1518,18 @@ async function main() {
     }
 
     if (stepped) {
-      popSparks.sampleSim(agents, NUM_AGENTS, grid, (ax, ay) => {
-        lastDeathGx = ax;
-        lastDeathGy = ay;
-        hasLastDeath = true;
+      // Sparks scan from a rotating cursor. Break simultaneous ties in
+      // simulation order, and never replace a survivor with an earlier death.
+      let victimBase = -1;
+      popSparks.sampleSim(agents, NUM_AGENTS, grid, (ax, ay, base) => {
+        if (!alive && runState === 'running' && base > victimBase) victimBase = base;
         terrain.addBloodSplat(ax, ay, 14);
       });
-      islanders.syncAgents(agents, NUM_AGENTS);
+      if (victimBase >= 0) {
+        lastVictim.set(agents.subarray(victimBase, victimBase + AGENT_STRIDE));
+        hasVictim = true;
+      }
+      if (!finishState) islanders.syncAgents(agents, NUM_AGENTS);
     }
 
     // Detect 10,000 -> 0 Speedrun Completion!
@@ -1516,6 +1544,7 @@ async function main() {
         timerEl.classList.add('is-done');
       }
       startFinishSequence(runFinalMs, runPowersUsed, replayPayload, currentRunToken);
+      sceneDt = dt * slowMoScale;
     }
 
     // Smooth final-survivor spotlight beacon when <= 25 islanders remain
@@ -1524,9 +1553,12 @@ async function main() {
 
     updateVolcanoVolleys(sceneDt);
     for (let v = 0; v < simSpeed; v++) {
-      meteorVfx.update(sceneDt);
-      lightningVfx.update(sceneDt);
-      freezeVfx.update(sceneDt);
+      // Let the blinding part of a strike clear while the victim and
+      // airborne blood stay in deep slow motion.
+      const impactDt = finishState ? dt : sceneDt;
+      meteorVfx.update(impactDt);
+      lightningVfx.update(impactDt);
+      freezeVfx.update(impactDt);
       spawnBeamVfx.update(sceneDt);
       popSparks.update(sceneDt);
     }
@@ -1616,8 +1648,7 @@ async function main() {
       }
     }
 
-    const totalShake = Math.min(1.5, meteorVfx.getShake() + lightningVfx.getShake() * 0.65 + (maxVortexSmooth * 0.14) + finishShakePulse);
-    finishShakePulse = 0;
+    const totalShake = Math.min(1.5, meteorVfx.getShake() + lightningVfx.getShake() * 0.65 + (maxVortexSmooth * 0.14));
     const flashAmt = lightningVfx.getFlash();
 
     camera.update(dt, totalShake);
@@ -1642,16 +1673,18 @@ async function main() {
 
     waterSky.renderSky(timeSec, flashAmt);
     terrain.render(vp, eye, timeSec, flashAmt);
-    props.render(vp, eye, timeSec, meta[31] !== 0);
+    props.render(vp, eye, timeSec, meta[31] !== 0, finishState?.killPos);
     waterSky.renderWater(vp, eye, heightTex, timeSec);
-    islanders.render(vp, eye, heightTex, agents, NUM_AGENTS, timeSec, subTick, camera.state.dist, raveSmooth, lastFewSmooth);
+    if (alive) {
+      islanders.render(vp, eye, heightTex, agents, NUM_AGENTS, timeSec, subTick, camera.state.dist, raveSmooth, lastFewSmooth);
+    }
 
     if (activePower > 0 && hoverHit) {
       const rCol = POWER_COLORS_RGB[activePower] || [1, 1, 1];
       targetReticle.render(vp, heightTex, hoverHit.gx, hoverHit.gy, POWER_RADIUS[activePower] || 5, rCol, timeSec, true);
     }
 
-    popSparks.render(vp, camRight, camUp, timeSec);
+    if (!finishState?.burst) popSparks.render(vp, camRight, camUp, timeSec);
     if (burningCount > 0) {
       firestormVfx.render(vp, camRight, camUp, grid, timeSec);
     }
@@ -1669,6 +1702,17 @@ async function main() {
     }
     meteorVfx.render(vp, camRight, camUp, timeSec);
     lightningVfx.render(vp, camRight, camUp, timeSec);
+
+    // A glacier or tornado can cover the entire victim. Composite the
+    // single tumbling model above the impact, preserving its own depth.
+    if (finishState) {
+      gl.depthMask(true);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      if (finishState.burst) popSparks.render(vp, camRight, camUp, timeSec);
+      else if (hasVictim) {
+        islanders.render(vp, eye, heightTex, lastVictim, 1, timeSec, 0, camera.state.dist, 0, 1);
+      }
+    }
 
     if (worldPoppers.length > 0) {
       updateWorldKillPoppers(meta, grid, vp, ts);

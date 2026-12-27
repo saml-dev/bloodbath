@@ -2,6 +2,8 @@
 // elevation (0.96 * 16.5) and the buried skirt stays sealed even after impacts.
 export const MAGMA_Y = 16.12;
 export const VOLCANO_ORIGIN = { wx: 0, wy: MAGMA_Y + 0.12, wz: 0 };
+export const CRATER_DEPTH = 3.5;
+export const FLOOR_SCALE = 0.56;
 
 // Parts 0, 8, 9 and 10 are rock, the magma pool, inner basalt and lava flows.
 export function buildVolcanoGeometry() {
@@ -40,12 +42,14 @@ export function buildVolcanoGeometry() {
       point(r, lip),
       point(r - 0.28, lip - (lip - MAGMA_Y) * 0.43, 0.02 * crag),
       point(3.46 + crag * 0.34, MAGMA_Y),
+      point((3.46 + crag * 0.34) * FLOOR_SCALE, MAGMA_Y - CRATER_DEPTH),
     ];
   });
 
   const basalt = [
     [0.26, 0.22, 0.24], [0.37, 0.29, 0.28], [0.32, 0.25, 0.26],
     [0.26, 0.19, 0.22], [0.59, 0.41, 0.33], [0.13, 0.07, 0.10], [0.22, 0.075, 0.06],
+    [0.12, 0.07, 0.08],
   ];
   // Split selected faces into rock / glowing runnel / rock. Sharing the edges
   // with the surrounding stone avoids coplanar decals or floating strips.
@@ -67,7 +71,7 @@ export function buildVolcanoGeometry() {
         triangle(p, q, r, color, id, lava ? 1 : shade);
         triangle(p, r, s, color, id, lava ? 0.85 : shade * 0.87);
       }
-      if (end !== undefined && j >= end) {
+      if (end !== undefined && j >= end && j < 7) {
         const [l, r] = channel[j], [ll, rr] = channel[j + 1];
         face(a[j], l, ll, a[j + 1]);
         face(l, r, rr, ll, true);
@@ -76,6 +80,8 @@ export function buildVolcanoGeometry() {
         face(a[j], b[j], b[j + 1], a[j + 1]);
       }
     }
+    // Bake the full pool for picking and height queries. Only the renderer
+    // slides this fan down the tapered throat to meet the last ring.
     triangle(a[7], b[7], [0, MAGMA_Y, 0], [1, 0.54, 0.04], 8, 1);
   }
   return {
