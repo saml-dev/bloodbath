@@ -1,7 +1,8 @@
 const CLIPS = [
   'meteor-launch', 'meteor-impact', 'lightning',
-  'tornado-cast', 'tornado-loop', 'firestorm', 'volcano', 'party',
-  'rave-drop', 'void-open', 'void-implode', 'deathray', 'prism', 'blood-burst',
+  'tornado-cast', 'tornado-loop', 'tornado-end', 'firestorm', 'volcano', 'party',
+  'rave-drop', 'void-open', 'void-loop', 'void-implode',
+  'deathray', 'beam-loop', 'beam-end', 'prism', 'blood-burst',
   'slowmo-drop', 'title-slam', 'victory', 'splash', 'select',
 ];
 const MAX_VOICES = 20;
@@ -23,8 +24,9 @@ export function createBattleAudio() {
   const loops = new Map();
   let enabled = false, finished = false;
   let ctx, limiter, unlockEl, iosSessionUnlocked = false, listening = false;
-  let windLevel = 0, partyRate = 0, drowned;
-  let nextSplash = 0, nextRay = 0;
+  let windLevel = 0, hadWind = false, partyRate = 0, voidLevel = 0, voidRate = 0.85, drowned;
+  let beamActive = false, beamStartedAt = 0, beamHoldUntil = 0;
+  let nextSplash = 0;
 
   function listen(on) {
     if (!Audio || on === listening) return;
@@ -78,32 +80,21 @@ export function createBattleAudio() {
   function createMixer() {
     limiter = ctx.createDynamicsCompressor();
     limiter.threshold.value = -8;
-    limiter.knee.value = 10;
-    limiter.ratio.value = 6;
+    limiter.knee.value = 12;
+    limiter.ratio.value = 8;
     limiter.attack.value = 0.002;
-    limiter.release.value = 0.15;
-    // Simultaneous casts can outrun the compressor's attack. Keep
-    // ordinary hits linear and round off only the loudest peaks.
-    const headroom = ctx.createGain();
-    headroom.gain.value = 0.25;
-    const safety = ctx.createWaveShaper();
-    const curve = new Float32Array(513);
-    for (let i = 0; i < curve.length; i++) {
-      const x = (i - 256) / 64; // Restore the gain across the full ±4 range.
-      const excess = Math.abs(x) - 0.7;
-      curve[i] = excess <= 0 ? x : Math.sign(x) * (0.7 + 0.27 * Math.tanh(excess / 0.27));
-    }
-    safety.curve = curve;
-    limiter.connect(headroom);
-    headroom.connect(safety);
-    safety.connect(ctx.destination);
+    limiter.release.value = 0.16;
+    const master = ctx.createGain();
+    master.gain.value = 0.88;
+    limiter.connect(master);
+    master.connect(ctx.destination);
   }
 
   async function loadClip(key) {
     if (!enabled || !ctx || loading.has(key) || buffers.has(key)) return;
     loading.add(key);
     try {
-      const response = await fetch(`./sfx/${key}.mp3?v=2`);
+      const response = await fetch(`./sfx/${key}.mp3?v=4`);
       if (!response.ok) {
         retryAfter.set(key, Date.now() + 5000);
         return;
@@ -115,7 +106,7 @@ export function createBattleAudio() {
       });
       retryAfter.delete(key);
       buffers.set(key, buffer);
-      if (key === 'party' || key === 'tornado-loop') syncLoops();
+      if (key === 'party' || key === 'tornado-loop' || key === 'beam-loop' || key === 'void-loop') syncLoops();
     } catch {
       // Retry after a short cooldown on a subsequent cast or unlock.
       retryAfter.set(key, Date.now() + 5000);
@@ -180,9 +171,17 @@ export function createBattleAudio() {
     try {
       const now = ctx.currentTime;
       const gain = voice.volume.gain;
-      gain.cancelScheduledValues(now);
-      gain.setTargetAtTime(0, now, duration / 6);
-      voice.source.stop(now + duration);
+      if (typeof gain.cancelAndHoldAtTime === 'function') {
+        gain.cancelAndHoldAtTime(now);
+      } else {
+        const cur = Number.isFinite(gain.value) ? gain.value : (voice.level || 0);
+        gain.cancelScheduledValues(now);
+        gain.setValueAtTime(cur, now);
+      }
+      const d = Math.max(0.015, duration);
+      gain.linearRampToValueAtTime(0, now + d);
+      // Stop slightly AFTER gain reaches true 0.0 so the waveform never hard-chops.
+      voice.source.stop(now + d + 0.025);
     } catch {
       try { voice.source.stop(); } catch {}
       dispose(voice);
@@ -190,7 +189,10 @@ export function createBattleAudio() {
   }
 
   function fadeOut() {
-    windLevel = partyRate = nextRay = nextSplash = 0;
+    windLevel = partyRate = voidLevel = nextSplash = 0;
+    hadWind = false;
+    beamActive = false;
+    beamStartedAt = beamHoldUntil = 0;
     // Each voice has its own gain so an immediate unmute can't revive old tails.
     try {
       for (const voice of [...voices]) fade(voice, 0.04);
@@ -263,10 +265,10 @@ export function createBattleAudio() {
     return voice;
   }
 
-  function setLoop(key, level, rate) {
+  function setLoop(key, level, rate, fadeOutDur = 0.22, gainTau = 0.065) {
     let voice = loops.get(key);
     if (!level) {
-      if (voice) fade(voice, 0.24);
+      if (voice) fade(voice, fadeOutDur);
       return;
     }
     if (!voice) {
@@ -275,19 +277,40 @@ export function createBattleAudio() {
       loops.set(key, voice);
     }
     if (voice.level !== level) {
-      voice.volume.gain.setTargetAtTime(level, ctx.currentTime, 0.065);
+      voice.volume.gain.setTargetAtTime(level, ctx.currentTime, gainTau);
       voice.level = level;
     }
     if (voice.rate !== rate) {
-      voice.source.playbackRate.setTargetAtTime(rate, ctx.currentTime, 0.04);
+      voice.source.playbackRate.setTargetAtTime(rate, ctx.currentTime, 0.045);
       voice.rate = rate;
     }
   }
 
   function syncLoops() {
     if (!enabled || ctx?.state !== 'running') return;
-    setLoop('tornado-loop', windLevel, 1);
-    setLoop('party', partyRate ? 0.15 : 0, partyRate);
+    setLoop('tornado-loop', windLevel, 1, 0.22, 0.065);
+    setLoop('party', partyRate ? 0.15 : 0, partyRate, 0.22, 0.065);
+    setLoop('void-loop', voidLevel, voidRate, 0.06, 0.05);
+    setLoop('beam-loop', beamActive ? 0.34 : 0, 1, 0.09, 0.035);
+  }
+
+  function stopDeathRay(immediate = false) {
+    if (!beamActive) return;
+    if (!immediate && ctx?.state === 'running' && (ctx.currentTime - beamStartedAt) < 0.20) {
+      beamHoldUntil = beamStartedAt + 0.20;
+      return;
+    }
+    beamActive = false;
+    beamHoldUntil = 0;
+    setLoop('beam-loop', 0, 1, 0.08, 0.03);
+    if (enabled && !finished) {
+      play('beam-end', 0.56, { rate: vary(1, 0.04), pan: 0 });
+    }
+  }
+
+  function keepDeathRayAlive() {
+    if (!beamActive || ctx?.state !== 'running') return;
+    beamHoldUntil = Math.max(beamHoldUntil, ctx.currentTime + 0.24);
   }
 
   function update(meta) {
@@ -297,18 +320,44 @@ export function createBattleAudio() {
     drowned = water;
     if (!enabled || finished) return;
 
-    // meta[20] is the longest timer. Count live slots for the wind level.
+    // Auto-release continuous Beam loop after a quick tap or replay sweep ends.
+    if (beamActive && ctx?.state === 'running' && ctx.currentTime >= beamHoldUntil) {
+      stopDeathRay(true);
+    }
+
+    // meta[20] is the longest tornado timer. Count live slots for the wind level,
+    // and play the wind exhale exit clip when the last tornado dissipates.
+    const prevHadWind = hadWind;
     windLevel = 0;
     if (meta[20] > 0) {
       let count = 0;
       for (let i = 32; i < 32 + 128 * 3 && count < 6; i += 3) {
         if (meta[i] & 0x1ff) count++;
       }
-      windLevel = 0.05 + 0.04 * Math.sqrt(Math.max(1, count));
+      windLevel = 0.14 + 0.05 * Math.sqrt(Math.max(1, count));
+      hadWind = true;
+    } else {
+      hadWind = false;
     }
+
+    // meta[25]: active Black Hole timer (bits 0..8, counts 75 -> 0) + charged flag (bits 9..11).
+    const holeRaw = meta[25] >>> 0;
+    const holeTimer = holeRaw & 511;
+    if (holeTimer > 0) {
+      const charged = ((holeRaw >>> 9) & 7) === 1;
+      const u = Math.max(0, Math.min(1, 1 - holeTimer / 75));
+      voidLevel = (charged ? 0.34 : 0.24) + u * (charged ? 0.24 : 0.18);
+      voidRate = (charged ? 1.05 : 0.85) + u * (charged ? 0.50 : 0.42);
+    } else {
+      voidLevel = 0;
+    }
+
     const parties = meta[8];
     partyRate = (parties & 0xfff) ? (parties & 0x1000 ? 1.12 : 1) : 0;
     syncLoops();
+    if (prevHadWind && !hadWind) {
+      play('tornado-end', 0.42, { rate: vary(1, 0.05), pan: 0 });
+    }
     if (deltaWater >= 6 && ctx?.state === 'running' && ctx.currentTime >= nextSplash) {
       if (play('splash', Math.min(0.28, 0.16 + (deltaWater - 6) * 0.005))) {
         nextSplash = ctx.currentTime + 0.5;
@@ -323,23 +372,41 @@ export function createBattleAudio() {
     syncLoops();
   }
 
+  function playBlackHole() {
+    if (!enabled || finished) return;
+    play('void-open', 0.78);
+    voidLevel = 0.24;
+    voidRate = 0.85;
+    syncLoops();
+  }
+
   function playDeathRay() {
-    if (!enabled || ctx?.state !== 'running' || ctx.currentTime < nextRay) return;
-    if (play('deathray', 0.55)) nextRay = ctx.currentTime + 0.16;
+    if (!enabled || finished || ctx?.state !== 'running') return;
+    const now = ctx.currentTime;
+    if (!beamActive) {
+      beamActive = true;
+      beamStartedAt = now;
+      play('deathray', 0.58, { rate: vary(1, 0.04), pan: 0 });
+      syncLoops();
+    }
+    beamHoldUntil = Math.max(beamHoldUntil, now + 0.24);
   }
 
   function playBlackHoleImplode(charged) {
+    voidLevel = 0;
+    setLoop('void-loop', 0, voidRate, 0.05, 0.03);
     play('void-implode', charged ? 0.97 : 0.78, { rate: vary(charged ? 0.88 : 1, 0.04) });
   }
 
   function playPrismRefract() {
     play('prism', 0.64, { rate: vary(1.03, 0.09) });
-    play('deathray', 0.14, { rate: vary(1.2, 0.05) });
   }
 
   function playGravityLens() {
+    voidLevel = 0;
+    setLoop('void-loop', 0, voidRate, 0.05, 0.03);
     play('void-implode', 0.78);
-    play('deathray', 0.48, { pan: -0.14 });
+    play('deathray', 0.44, { pan: -0.14 });
     play('prism', 0.4, { pan: 0.14 });
   }
 
@@ -360,8 +427,11 @@ export function createBattleAudio() {
   function finish(key, level) {
     // The simulation can retain active timers throughout the end sequence.
     finished = true;
-    windLevel = partyRate = 0;
-    for (const voice of loops.values()) fade(voice, 0.28);
+    windLevel = partyRate = voidLevel = 0;
+    hadWind = false;
+    beamActive = false;
+    beamStartedAt = beamHoldUntil = 0;
+    for (const voice of [...loops.values()]) fade(voice, 0.28);
     finale(key, level);
   }
 
@@ -371,8 +441,9 @@ export function createBattleAudio() {
     playMeteorImpact: () => { play('meteor-impact', 0.86); },
     playLightning: () => { play('lightning', 0.8); },
     playVortex: () => { play('tornado-cast', 0.66); },
-    playBlackHole: () => { play('void-open', 0.79); },
-    playBlackHoleImplode, playDeathRay, playPrismRefract, playGravityLens,
+    playBlackHole,
+    playBlackHoleImplode, playDeathRay, keepDeathRayAlive, stopDeathRay,
+    playPrismRefract, playGravityLens,
     playTikiParty, playReset,
     playFirenado: () => tornadoCombo('firestorm', 0.89),
     playThundernado: () => tornadoCombo('lightning', 1),

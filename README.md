@@ -10,7 +10,7 @@ A Pocket God–inspired 3D island sandbox powered by [Blood](https://blood-lang.
 
 - **10,000-agent Blood Wasm simulation** (`sim/src/sim.blood`): Compiles down to a ~46 KB raw / 16 KB gzipped `.wasm` binary that steps all 10,000 villagers, terrain deformation, ballistic physics, fires, freezes, tornadoes, black holes, death rays, and elemental combos in under 1 ms per tick.
 - **Zero-dependency WebGL2 3D renderer** (`web/js/`): Instanced 3D islanders, procedural low-poly props, terrain shader with persistent crimson splatter stains, and 3D VFX for meteors, lightning, ice spires, wildfires, tornadoes, black holes, and refracted death rays.
-- **Sample-based WebAudio engine** (`web/js/audio/battle-audio.js`, `web/sfx/`): 19 mastered CC0 foley recordings lazy-loaded on unmute with pitch variation, stereo spread, voice budgeting, and mobile Safari playback support.
+- **Sample-based WebAudio engine** (`web/js/audio/battle-audio.js`, `web/sfx/`): 23 mastered CC0 foley recordings (including seamless Beam, Void, and Tornado loops) lazy-loaded on unmute with pitch variation, stereo spread, voice budgeting, and mobile Safari playback support.
 - **Cloudflare Workers + SQLite Durable Object** (`server/pocket-island-worker.ts`): Stateless edge Wasm replay verification, global Top-10 speedrun leaderboard, shareable run replays (`?replay=<id>`), optional X handle verification, and token-gated private metrics.
 
 ## Powers & Combos

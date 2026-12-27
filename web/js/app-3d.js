@@ -31,7 +31,7 @@ import { createTerrain3D } from './engine/terrain-3d.js?v=73';
 import { createWaterSky3D } from './engine/water-sky-3d.js?v=75';
 import { createWarriors3D } from './engine/warriors-3d.js?v=73';
 import { createProps3D } from './engine/props-3d.js?v=73';
-import { createCamera3D } from './engine/camera-3d.js?v=72';
+import { createCamera3D } from './engine/camera-3d.js?v=78';
 
 import { createPlasmaBatch } from './vfx/plasma-batch.js?v=73';
 import { createBlackHoleVfx } from './vfx/blackhole-vfx.js?v=73';
@@ -44,7 +44,7 @@ import { createReinforceVfx } from './vfx/reinforce-vfx.js?v=75';
 import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=75';
 import { createTargetReticle } from './vfx/target-reticle.js?v=73';
 
-import { createBattleAudio } from './audio/battle-audio.js?v=77';
+import { createBattleAudio } from './audio/battle-audio.js?v=78';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=77';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=68';
 import { createAnnihilatedFx } from './ui/annihilated-fx.js?v=75';
@@ -1548,11 +1548,13 @@ async function main() {
     },
     onHover(cx, cy) { hoverHit = aim(cx, cy); },
     canCarve: () => activePower === 10 && canAim(),
+    onCarveEnd: () => audio.stopDeathRay(),
     onCarve(cx, cy) {
       hoverHit = null;
       hideControlHint();
       const hit = aim(cx, cy);
       if (!hit || hit.gx < 3 || hit.gx > 61 || hit.gy < 3 || hit.gy > 61) return;
+      audio.keepDeathRayAlive();
       const now = performance.now();
       // The wall clock sets the feel. The three-tick minimum also keeps
       // holds legal on devices where the simulation falls behind real time.

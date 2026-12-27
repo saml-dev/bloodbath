@@ -308,6 +308,7 @@ export function createCamera3D(canvas, options = {}) {
         tapCandidate = null;
       }
     } else if (activePointers.size >= 2) {
+      cancelCarve();
       hadMultiTouch = true;
       tapCandidate = null;
       dragMode = 'pinch';
@@ -328,7 +329,10 @@ export function createCamera3D(canvas, options = {}) {
   };
 
   function cancelCarve() {
-    if (dragMode === 'carve') dragMode = null;
+    if (dragMode === 'carve') {
+      dragMode = null;
+      options.onCarveEnd?.();
+    }
   }
 
   // Poll on the render clock so a stationary hold repeats and high-frequency
@@ -455,10 +459,12 @@ export function createCamera3D(canvas, options = {}) {
     }
 
     if (activePointers.size === 0) {
+      const wasCarving = dragMode === 'carve';
       dragMode = null;
       state.isDragging = false;
       hadMultiTouch = false;
       lastPinchDist = 0;
+      if (wasCarving) options.onCarveEnd?.();
       // Clamp release inertia so quick flicks feel lively but controlled
       state.velYaw = clamp(state.velYaw, -5.0, 5.0);
       state.velPitch = clamp(state.velPitch, -3.5, 3.5);
@@ -482,7 +488,10 @@ export function createCamera3D(canvas, options = {}) {
     if (onHover) onHover(null, null);
   };
   const onBlur = () => {
+    const wasCarving = dragMode === 'carve';
     activePointers.clear();
+    dragMode = null;
+    if (wasCarving) options.onCarveEnd?.();
     dragMode = tapCandidate = null;
     state.isDragging = false;
   };
