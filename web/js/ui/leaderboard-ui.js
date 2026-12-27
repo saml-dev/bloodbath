@@ -174,7 +174,7 @@ function buildPaceMetaHtml({ timeMs, isTop10, tenthMs, bestMs, isNewBest, runSum
   const discoveredCount = Number(runSummary?.discoveredCount);
   const totalCombos = Number.isFinite(Number(runSummary?.totalCombos)) && Number(runSummary.totalCombos) > 0
     ? Math.trunc(Number(runSummary.totalCombos))
-    : 10;
+    : 7;
   if (Number.isFinite(discoveredCount) && discoveredCount > 0) {
     chips.push(`<span class="pb-combos-meta">${Math.trunc(discoveredCount)}/${totalCombos} combos discovered</span>`);
   }

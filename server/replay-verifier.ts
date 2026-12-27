@@ -43,7 +43,7 @@ const MAX_VERIFY_WALL_MS = 2500; // hard safety cap against pathological inputs
 const MAX_PLAYER_CASTS_PER_TICK = 4;
 const MAX_PLAYER_CASTS_PER_SEC = 24; // sliding 30-tick (1s) window
 const MAX_VOLCANO_BOMBS = 5;
-const ALLOWED_REPLAY_POWERS = new Set([2, 3, 4, 5, 6, 7, 9, 10]);
+const ALLOWED_REPLAY_POWERS = new Set([2, 3, 5, 7, 9, 10]);
 const MIN_TIME_MS = 1200;
 
 export function parseAndSanitizeReplay(raw: unknown): { replay: CleanReplay; json: string } | null {

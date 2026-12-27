@@ -1257,7 +1257,7 @@ canvas {
 
 @media (max-width: 560px) {
   #power-dock-host {
-    width: min(calc(100vw - 16px), 392px);
+    width: min(calc(100vw - 16px), 336px);
   }
   .tap-hint {
     display: none !important;

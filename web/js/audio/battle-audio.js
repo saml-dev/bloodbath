@@ -1,6 +1,6 @@
 const CLIPS = [
-  'meteor-launch', 'meteor-impact', 'lightning', 'freeze', 'ice-shatter',
-  'tornado-cast', 'tornado-loop', 'firestorm', 'volcano', 'steam', 'party',
+  'meteor-launch', 'meteor-impact', 'lightning',
+  'tornado-cast', 'tornado-loop', 'firestorm', 'volcano', 'party',
   'rave-drop', 'void-open', 'void-implode', 'deathray', 'prism', 'blood-burst',
   'slowmo-drop', 'title-slam', 'victory', 'splash', 'select',
 ];
@@ -103,7 +103,7 @@ export function createBattleAudio() {
     if (!enabled || !ctx || loading.has(key) || buffers.has(key)) return;
     loading.add(key);
     try {
-      const response = await fetch(`./sfx/${key}.mp3?v=1`);
+      const response = await fetch(`./sfx/${key}.mp3?v=2`);
       if (!response.ok) {
         retryAfter.set(key, Date.now() + 5000);
         return;
@@ -348,11 +348,6 @@ export function createBattleAudio() {
     play(accent, 0.68, { rate: vary(rate, 0.05), pan: 0.12 });
   }
 
-  function playIceShatter() {
-    play('ice-shatter', 0.94);
-    play('freeze', 0.24, { rate: vary(0.78, 0.04) });
-  }
-
   function playReset() {
     clear();
     play('select', 0.24, { rate: 0.76, pan: 0 });
@@ -375,19 +370,14 @@ export function createBattleAudio() {
     playMeteorLaunch: () => { play('meteor-launch', 0.56); },
     playMeteorImpact: () => { play('meteor-impact', 0.86); },
     playLightning: () => { play('lightning', 0.8); },
-    playFreeze: () => { play('freeze', 0.69); },
     playVortex: () => { play('tornado-cast', 0.66); },
     playBlackHole: () => { play('void-open', 0.79); },
     playBlackHoleImplode, playDeathRay, playPrismRefract, playGravityLens,
-    playFirestorm: () => { play('firestorm', 0.7); },
     playTikiParty, playReset,
     playFirenado: () => tornadoCombo('firestorm', 0.89),
     playThundernado: () => tornadoCombo('lightning', 1),
-    playBlizzardnado: () => tornadoCombo('freeze', 1),
     playVolcanoEruption: () => { play('volcano', 0.94); },
-    playIceShatter,
     playRaveDrop: () => { play('rave-drop', 0.89); },
-    playSteamQuench: () => { play('steam', 0.64); },
     playFinalKillSlowMo: () => finish('slowmo-drop', 0.94),
     playFinalBloodBurst: () => finale('blood-burst'),
     playTitleSlam: () => finale('title-slam'),

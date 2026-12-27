@@ -24,7 +24,6 @@ import { buildRockGeometry } from './models/rock-cliff-model.js';
 import { buildSailboatGeometry } from './models/dock-boat-model.js';
 import { buildCloudGeometry } from './models/cloud-model.js';
 import { buildMeteorGeometry } from './models/meteor-model.js';
-import { buildIceCrystalGeometry } from './models/ice-crystal-model.js';
 import { buildBannerGeometry } from './models/banner-flag-model.js';
 
 import { createSharedNoiseTexture } from './engine/noise-tex.js?v=73';
@@ -40,26 +39,23 @@ import { createDeathRayVfx } from './vfx/deathray-vfx.js?v=73';
 import { createMeteorVfx } from './vfx/meteor-vfx.js?v=75';
 import { createVortexVfx } from './vfx/vortex-vfx.js?v=75';
 import { createLightningVfx } from './vfx/lightning-vfx.js?v=73';
-import { createFreezeVfx } from './vfx/freeze-vfx.js?v=73';
 import { createFirestormVfx } from './vfx/firestorm-vfx.js?v=75';
 import { createReinforceVfx } from './vfx/reinforce-vfx.js?v=75';
 import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=75';
 import { createTargetReticle } from './vfx/target-reticle.js?v=73';
 
-import { createBattleAudio } from './audio/battle-audio.js?v=76';
-import { createPowerDock3D } from './ui/power-dock-3d.js?v=75';
+import { createBattleAudio } from './audio/battle-audio.js?v=77';
+import { createPowerDock3D } from './ui/power-dock-3d.js?v=77';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=68';
 import { createAnnihilatedFx } from './ui/annihilated-fx.js?v=75';
-import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=75';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=77';
 
 const TITLE_START_MS = 2350;
 const POWER_RADIUS = {
   1: 4.5,  // Spawn islanders
   2: 6.5,  // Lightning zap
   3: 6.2,  // Meteor blast
-  4: 9.5,  // Blizzard freeze
   5: 7.5,  // Tornado funnel
-  6: 7.6,  // Wildfire
   7: 7.5,  // Tiki Party magnet
   9: 12.5, // Gravitational pull
   10: 3.54, // Beam core
@@ -69,9 +65,7 @@ const POWER_COLORS_RGB = {
   1: [0.16, 0.86, 0.56],
   2: [1.0, 0.85, 0.25],
   3: [1.0, 0.45, 0.14],
-  4: [0.35, 0.85, 1.0],
   5: [0.68, 0.56, 1.0],
-  6: [1.0, 0.42, 0.12],
   7: [0.98, 0.36, 0.66],
   9: [0.64, 0.22, 1.0],
   10: [1.0, 0.08, 0.29],
@@ -244,7 +238,6 @@ async function main() {
     sailboat: buildSailboatGeometry(),
     cloud: buildCloudGeometry(),
     meteor: buildMeteorGeometry(),
-    ice: buildIceCrystalGeometry(),
     banner: buildBannerGeometry(),
   };
 
@@ -265,7 +258,6 @@ async function main() {
   const meteorVfx = createMeteorVfx(gl, models.meteor);
   const vortexVfx = createVortexVfx(gl);
   const lightningVfx = createLightningVfx(gl);
-  const freezeVfx = createFreezeVfx(gl, models.ice);
   const firestormVfx = createFirestormVfx(gl, volcano);
   const spawnBeamVfx = createReinforceVfx(gl, models.banner);
   const popSparks = createCombatSparksVfx(gl, volcano);
@@ -288,26 +280,23 @@ async function main() {
   const controlHintEl = document.getElementById('control-hint');
 
   const COMBO_STORAGE_KEY = 'bloodbath_combos_v1';
-  const TOTAL_COMBOS = 10;
   const COMBO_CALLOUTS = {
     1:  { title: 'FIRENADO',        sub: 'BLAZING VORTEX',    accent: '#fb923c' },
     2:  { title: 'THUNDERNADO',     sub: 'LIGHTNING VORTEX',  accent: '#38bdf8' },
-    3:  { title: 'BLIZZARDNADO',    sub: 'FREEZING VORTEX',   accent: '#7dd3fc' },
     4:  { title: 'ERUPTION',        sub: '5 LAVA METEORS',    accent: '#f97316' },
-    5:  { title: 'ICE SHATTER',     sub: 'FROZEN BLAST',      accent: '#22d3ee' },
     6:  { title: 'ELECTRIC RAVE',   sub: 'ISLAND MAGNET',     accent: '#f472b6' },
-    7:  { title: 'STEAM QUENCH',    sub: 'THERMAL SHOCK',     accent: '#e2e8f0' },
     8:  { title: 'PRISM BEAM',      sub: '5× REFRACTED RAYS', accent: '#ff2e63' },
     9:  { title: 'PLASMA COLLAPSE', sub: 'SUPERCHARGED VOID', accent: '#c084fc' },
     10: { title: 'GRAVITY LENS',    sub: 'VOID DETONATION',   accent: '#e879f9' },
   };
+  const TOTAL_COMBOS = Object.keys(COMBO_CALLOUTS).length;
   const discoveredCombos = new Set();
   try {
     const saved = JSON.parse(localStorage.getItem(COMBO_STORAGE_KEY) || '[]');
     if (Array.isArray(saved)) {
       for (const id of saved) {
         const n = Number(id);
-        if (Number.isInteger(n) && n >= 1 && n <= TOTAL_COMBOS) discoveredCombos.add(n);
+        if (Number.isInteger(n) && COMBO_CALLOUTS[n]) discoveredCombos.add(n);
       }
     }
   } catch {}
@@ -402,20 +391,15 @@ async function main() {
     7: 'party',
     2: 'zap',
     3: 'meteor',
-    4: 'freeze',
     5: 'tornado',
-    6: 'fire',
     9: 'blackhole',
     10: 'deathray',
   };
   const COMBO_METRIC_KEY = {
     1: 'firenado',
     2: 'thundernado',
-    3: 'blizzardnado',
     4: 'volcano',
-    5: 'shatter',
     6: 'rave',
-    7: 'steam',
     8: 'prism',
     9: 'collapse',
     10: 'lens',
@@ -792,9 +776,7 @@ async function main() {
   const KILL_POWER_META = {
     2: { icon: '⚡', label: 'LIGHTNING', accent: '#fbbf24' },
     3: { icon: '☄️', label: 'METEOR', accent: '#fb923c' },
-    4: { icon: '❄️', label: 'FREEZE', accent: '#38bdf8' },
     5: { icon: '🌪️', label: 'TORNADO', accent: '#a78bfa' },
-    6: { icon: '🔥', label: 'WILDFIRE', accent: '#f97316' },
     9: { icon: '✦', label: 'VOID', accent: '#a855f7' },
     10: { icon: '✴️', label: 'BEAM', accent: '#ff1757' },
   };
@@ -859,13 +841,10 @@ async function main() {
   }
 
   function renderPopperAdds(popper) {
-    const key = `${popper.initial}|${popper.drowned}|${popper.burned}|${popper.shatter ? 1 : 0}`;
+    const key = `${popper.initial}|${popper.drowned}|${popper.burned}`;
     if (popper.lastAddsKey === key) return;
     popper.lastAddsKey = key;
     const parts = [];
-    if (popper.shatter) {
-      parts.push('<span class="fn-chip fn-chip-shatter">❄️💥 SHATTER</span>');
-    }
     if (popper.drowned > 0) {
       parts.push(`<span class="fn-chip fn-chip-drown">+${popper.drowned.toLocaleString('en-US')} 🌊</span>`);
     }
@@ -1275,13 +1254,8 @@ async function main() {
       audio.playLightning();
     } else if (powerId === 3) {
       audio.playMeteorImpact();
-    } else if (powerId === 4) {
-      freezeVfx.trigger(wx, wy, wz);
-      audio.playFreeze();
     } else if (powerId === 5) {
       audio.playVortex();
-    } else if (powerId === 6) {
-      audio.playFirestorm();
     } else if (powerId === 8) {
       audio.playReset();
     } else if (powerId === 9) {
@@ -1718,7 +1692,6 @@ async function main() {
     meteorVfx.warm(warmMats.viewProj, warmMats.right, warmMats.up);
     vortexVfx.warm(warmMats.viewProj, warmMats.right, warmMats.up);
     lightningVfx.warm(warmMats.viewProj, warmMats.right, warmMats.up);
-    freezeVfx.warm(warmMats.viewProj, warmMats.right, warmMats.up);
     firestormVfx.warm(warmMats.viewProj, warmMats.right, warmMats.up);
     gl.disable(gl.SCISSOR_TEST);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1730,14 +1703,12 @@ async function main() {
   let frameNum = 0;
   let accLocal = 0;
   const stormZapSlots = [];
-  const blizzSlots = [];
   const activeParties = [];
   const partyPool = Array.from({ length: MAX_PARTIES }, () => ({ wx: 0, wy: 0, wz: 0 }));
   const vortexBatchList = Array.from({ length: MAX_VORTICES }, () => ({ wx: 0, wy: 0, wz: 0, active: 0, time: 0, elem: 0 }));
   const scratchCoord = { wx: 0, wy: 0, wz: 0 };
   let lastComboSeq = (sim.views().meta[28] >>> 8);
   let lastStormZapAt = 0;
-  let lastBlizzBurstAt = 0;
   let lastRaveBeamAt = 0;
   let lastRaveZapAt = 0;
   let raveBeamColorIdx = 0;
@@ -1781,10 +1752,6 @@ async function main() {
       lightningVfx.trigger(wx, wy, wz, [0.35, 0.94, 1.0]);
       lightningVfx.trigger(wx + 3.5, wy, wz - 2.5, [1.0, 0.92, 0.32]);
       audio.playThundernado();
-    } else if (comboId === 3) {
-      freezeVfx.trigger(wx, wy, wz);
-      audio.playBlizzardnado();
-      terrainDirty = true;
     } else if (comboId === 4) {
       audio.playVolcanoEruption();
       terrainDirty = true;
@@ -1792,28 +1759,12 @@ async function main() {
         const targets = volcanoTargets(sim.views().grid);
         if (targets.length) volcanoVolleys.push({ targets, delay: 0, first: true });
       }
-    } else if (comboId === 5) {
-      freezeVfx.trigger(wx, wy, wz);
-      freezeVfx.trigger(wx + 4.8, wy, wz + 2.8);
-      freezeVfx.trigger(wx - 4.4, wy, wz - 3.0);
-      lightningVfx.trigger(wx, wy, wz, [0.42, 0.96, 1.0]);
-      audio.playIceShatter();
-      if (activeKillPopper) {
-        activeKillPopper.shatter = true;
-        activeKillPopper.el.style.setProperty('--fn-accent', '#22d3ee');
-        renderPopperAdds(activeKillPopper);
-        triggerPopperBump(activeKillPopper);
-      }
     } else if (comboId === 6) {
       spawnBeamVfx.trigger(wx, wy, wz, 2);
       lightningVfx.trigger(wx, wy, wz, [1.0, 0.30, 0.85]);
       lightningVfx.trigger(wx + 4.0, wy, wz - 3.0, [0.25, 0.95, 1.0]);
       lightningVfx.trigger(wx - 4.0, wy, wz + 3.0, [1.0, 0.92, 0.25]);
       audio.playRaveDrop();
-    } else if (comboId === 7) {
-      freezeVfx.trigger(wx, wy, wz);
-      audio.playSteamQuench();
-      terrainDirty = true;
     } else if (comboId === 8) {
       const tx = Math.round(gx * 100), ty = Math.round(gy * 100);
       const baseAngle = ((tx * 19 + ty * 31) & 1023) * (6.2831853 / 1024);
@@ -2081,7 +2032,6 @@ async function main() {
       const impactDt = finishState ? dt : sceneDt;
       meteorVfx.update(impactDt);
       lightningVfx.update(impactDt);
-      freezeVfx.update(impactDt);
       spawnBeamVfx.update(sceneDt);
       blackholeVfx.update(sceneDt);
       deathrayVfx.update(sceneDt);
@@ -2132,14 +2082,12 @@ async function main() {
 
     let maxVortexSmooth = 0;
     stormZapSlots.length = 0;
-    blizzSlots.length = 0;
     for (let k = 0; k < MAX_VORTICES; k++) {
       const rawV = meta[VORTEX_META_BASE + k * 3] >>> 0;
       const vt = rawV & 0x1ff;
       if (vt > 0) {
         vortexElemArr[k] = (rawV >>> 9) & 0x7;
         if (vortexElemArr[k] === 2) stormZapSlots.push(k);
-        if (vortexElemArr[k] === 3) blizzSlots.push(k);
       }
       const targetRatio = vt > 0 ? Math.min(1, vt / 18) : 0;
       vortexSmoothArr[k] += (targetRatio - vortexSmoothArr[k]) * Math.min(1, dt * 8);
@@ -2160,16 +2108,6 @@ async function main() {
           const sp = worldCoordsForGrid(sgx, sgy);
           lightningVfx.trigger(sp.wx, sp.wy, sp.wz, b === 0 ? [0.22, 0.95, 1.0] : [1.0, 0.92, 0.30]);
         }
-      }
-    }
-
-    if (!finishState && !isReplayPaused && blizzSlots.length > 0 && (ts - lastBlizzBurstAt) >= 720) {
-      lastBlizzBurstAt = ts;
-      const count = Math.min(blizzSlots.length, 6);
-      for (let i = 0; i < count; i++) {
-        const bb = VORTEX_META_BASE + blizzSlots[i] * 3;
-        const bp = worldCoordsForGrid(meta[bb + 1] * 0.01, meta[bb + 2] * 0.01);
-        freezeVfx.trigger(bp.wx, bp.wy, bp.wz);
       }
     }
 
@@ -2247,7 +2185,6 @@ async function main() {
     if (burningCount > 0) {
       firestormVfx.render(vp, camRight, camUp, timeSec, finishState?.killPos);
     }
-    freezeVfx.render(vp, camRight, camUp, timeSec);
     spawnBeamVfx.render(vp, camRight, camUp, timeSec);
 
     let activeVortexCount = 0;

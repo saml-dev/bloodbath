@@ -299,21 +299,8 @@ export const POWER_SPECS = Object.freeze([
     iconSvg: ICONS.meteor,
   }),
   Object.freeze({
-    id: 4,
-    key: '4',
-    slug: 'freeze',
-    label: 'Freeze',
-    shortLabel: 'Freeze',
-    accent: '#06b6d4',
-    accentLight: '#a5f3fc',
-    accentDark: '#0e7490',
-    accentGlow: 'rgba(6, 182, 212, 0.52)',
-    teamColored: false,
-    iconSvg: ICONS.freeze,
-  }),
-  Object.freeze({
     id: 5,
-    key: '5',
+    key: '4',
     slug: 'vortex',
     label: 'Tornado',
     shortLabel: 'Tornado',
@@ -325,25 +312,12 @@ export const POWER_SPECS = Object.freeze([
     iconSvg: ICONS.vortex,
   }),
   Object.freeze({
-    id: 6,
-    key: '6',
-    slug: 'firestorm',
-    label: 'Fire',
-    shortLabel: 'Fire',
-    accent: '#ef4444',
-    accentLight: '#fca5a5',
-    accentDark: '#b91c1c',
-    accentGlow: 'rgba(239, 68, 68, 0.54)',
-    teamColored: false,
-    iconSvg: ICONS.firestorm,
-  }),
-  Object.freeze({
-    id: 9, key: '7', slug: 'blackhole', label: 'Void', shortLabel: 'Void',
+    id: 9, key: '5', slug: 'blackhole', label: 'Void', shortLabel: 'Void',
     accent: '#823ce0', accentLight: '#d8afff', accentDark: '#42147d',
     accentGlow: 'rgba(131, 54, 245, 0.56)', teamColored: false, iconSvg: ICONS.blackhole,
   }),
   Object.freeze({
-    id: 10, key: '8', slug: 'deathray', label: 'Beam', shortLabel: 'Beam',
+    id: 10, key: '6', slug: 'deathray', label: 'Beam', shortLabel: 'Beam',
     accent: '#f51c5b', accentLight: '#ffa7bd', accentDark: '#ae0b38',
     accentGlow: 'rgba(247, 23, 85, 0.52)', teamColored: false, iconSvg: ICONS.deathray,
   }),
@@ -686,11 +660,11 @@ function injectStyles() {
     @media (max-width: 560px) {
       .pd3d-dock {
         display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         align-items: stretch;
-        width: min(100%, 392px);
-        gap: 9px 6px;
-        padding: 7px 7px 9px;
+        width: min(100%, 336px);
+        gap: 9px 7px;
+        padding: 7px 8px 9px;
         border-radius: 20px;
       }
 
