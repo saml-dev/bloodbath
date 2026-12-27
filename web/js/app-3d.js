@@ -173,7 +173,7 @@ async function main() {
   let initialToken = null;
   try {
     [sim, initialToken] = await Promise.all([
-      loadBattleWasm('./civ.wasm?v=75'),
+      loadBattleWasm('./civ.wasm?v=81'),
       fetchRunToken(),
     ]);
   } catch {
@@ -284,7 +284,7 @@ async function main() {
     1:  { title: 'FIRENADO',        sub: 'BLAZING VORTEX',    accent: '#fb923c' },
     2:  { title: 'THUNDERNADO',     sub: 'LIGHTNING VORTEX',  accent: '#38bdf8' },
     4:  { title: 'ERUPTION',        sub: '5 LAVA METEORS',    accent: '#f97316' },
-    6:  { title: 'ELECTRIC RAVE',   sub: 'ISLAND MAGNET',     accent: '#f472b6' },
+    6:  { title: 'ELECTRIC RAVE',   sub: 'CROWD MAGNET',      accent: '#f472b6' },
     8:  { title: 'PRISM BEAM',      sub: '5× REFRACTED RAYS', accent: '#ff2e63' },
     9:  { title: 'PLASMA COLLAPSE', sub: 'SUPERCHARGED VOID', accent: '#c084fc' },
     10: { title: 'GRAVITY LENS',    sub: 'VOID DETONATION',   accent: '#e879f9' },

@@ -522,30 +522,24 @@ pub fn apply_power(
             }
         }
     } else if power_id == PWR_PARTY {
-        // Drop a glowing 3D Tiki Party Bonfire (up to 32 simultaneous!) — islanders swarm & dance!
-        let best_p: u64 = 0
-        let min_pt: u32 = 0xffff_ffffu32
+        // Limit to 1 active Tiki Party Bonfire at a time — dropping a new one moves it cleanly!
         for k in 0..MAX_PARTIES {
-            let pt_cur = meta[M_PARTY_BASE + k * 3] & 0xfffu32
-            if pt_cur == 0u32 {
-                best_p = k
-                break
-            }
-            if pt_cur < min_pt {
-                min_pt = pt_cur
-                best_p = k
-            }
+            let kb = M_PARTY_BASE + k * 3
+            meta[kb] = 0u32
+            meta[kb + 1] = 0u32
+            meta[kb + 2] = 0u32
         }
-        let pb = M_PARTY_BASE + best_p * 3
+        let pb = M_PARTY_BASE
         meta[pb] = 480u32
         meta[pb + 1] = (px * 100.0f32).to_i64().to_u32()
         meta[pb + 2] = (py * 100.0f32).to_i64().to_u32()
-        let prev_rave = meta[M_PARTY_TIMER] & 0x1000u32
-        meta[M_PARTY_TIMER] = prev_rave | 480u32
+        meta[M_PARTY_TIMER] = 480u32
         meta[M_PARTY_X100] = meta[pb + 1]
         meta[M_PARTY_Y100] = meta[pb + 2]
-        // Invite nearby islanders to start dancing!
+        // Invite up to 750 nearby islanders to start dancing!
+        let invited: u32 = 0u32
         for i in 0..n {
+            if invited >= 750u32 { break }
             let ab = i * AGENT_STRIDE
             if agents[ab + A_ALIVE] <= 0.0f32 { continue }
             let dx = agents[ab + A_X] - px
@@ -555,6 +549,7 @@ pub fn apply_power(
                 if st == ST_CHILL {
                     agents[ab + A_STATE] = ST_DANCE
                 }
+                invited += 1u32
             }
         }
     } else if power_id == PWR_LIGHTNING {
@@ -564,6 +559,8 @@ pub fn apply_power(
         }
         // Combo 2: Lightning on a non-electrified Tiki Party Bonfire -> ELECTRIC TIKI RAVE (once per party)!
         let rave_hit = false
+        let rave_x = px
+        let rave_y = py
         for pk in 0..MAX_PARTIES {
             let pb = M_PARTY_BASE + pk * 3
             let raw_p = meta[pb]
@@ -576,19 +573,28 @@ pub fn apply_power(
                     meta[pb] = 0x1000u32 | 560u32
                     meta[M_PARTY_TIMER] = 0x1000u32 | 560u32
                     rave_hit = true
+                    rave_x = ptx
+                    rave_y = pty
                 }
             }
         }
         if rave_hit {
+            let rave_invited: u32 = 0u32
             for i in 0..n {
+                if rave_invited >= 1600u32 { break }
                 let ab = i * AGENT_STRIDE
                 if agents[ab + A_ALIVE] <= 0.0f32 { continue }
-                let st = agents[ab + A_STATE]
-                if st == ST_CHILL {
-                    agents[ab + A_STATE] = ST_DANCE
+                let dx = agents[ab + A_X] - rave_x
+                let dy = agents[ab + A_Y] - rave_y
+                if dx * dx + dy * dy < 625.0f32 {
+                    let st = agents[ab + A_STATE]
+                    if st == ST_CHILL {
+                        agents[ab + A_STATE] = ST_DANCE
+                    }
+                    rave_invited += 1u32
                 }
             }
-            emit_combo(mut meta, COMBO_ELECTRIC_RAVE, px, py)
+            emit_combo(mut meta, COMBO_ELECTRIC_RAVE, rave_x, rave_y)
         } else {
             // Jagged 3D lightning strike: zaps ground zero, shatters frozen ice pops, & blasts nearby skyward!
             let zaps: u32 = 0u32
@@ -1293,6 +1299,7 @@ pub fn step_world(
     let prev_alive: u32 = meta[M_ALIVE]
     let cnt_alive: u32 = 0u32
     let cnt_dancing: u32 = 0u32
+    let party_pulled: u32 = 0u32
     let cnt_panicking: u32 = 0u32
     let cnt_swimming: u32 = 0u32
     let cnt_frozen_p: u32 = 0u32
@@ -1699,8 +1706,10 @@ pub fn step_world(
             let pdx = near_px - ax
             let pdy = near_py - ay
             let pd2 = best_pd2
-            let party_pull_r2 = if any_rave { 2400.0f32 } else { 460.0f32 }
-            if pd2 < party_pull_r2 {
+            let party_pull_r2 = if any_rave { 625.0f32 } else { 260.0f32 }
+            let party_cap = if any_rave { 1600u32 } else { 750u32 }
+            if pd2 < party_pull_r2 && party_pulled < party_cap {
+                party_pulled += 1u32
                 st = ST_DANCE
                 cnt_dancing += 1u32
                 if pd2 < 36.0f32 {
@@ -2051,4 +2060,15 @@ test "blizzardnado freezes prism beam drains tornado and volcano kills inner rin
     assert m[M_POPS_TICK] == m[M_ZAPPED]
     assert m[M_ALIVE] + m[M_ZAPPED] == 400u32
     assert m[M_ZAPPED] == m[M_DIRECT_TOT] + m[M_DROWNED_TOT] + m[M_BURNED_TOT]
+
+    // Party limited to 1 active at a time; placing a new party replaces the old slot and clears rave bit
+    let _ = apply_power(mut m, mut g, mut a, PWR_RESET, 0u32, 32.0f32, 32.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_PARTY, 0u32, 20.0f32, 20.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_LIGHTNING, 0u32, 20.0f32, 20.0f32)
+    assert (m[M_PARTY_TIMER] & 0x1000u32) != 0u32
+    let _ = apply_power(mut m, mut g, mut a, PWR_PARTY, 0u32, 42.0f32, 42.0f32)
+    assert (m[M_PARTY_TIMER] & 0x1000u32) == 0u32
+    assert m[M_PARTY_BASE] == 480u32
+    assert m[M_PARTY_BASE + 1] == 4200u32
+    assert m[M_PARTY_BASE + 3] == 0u32
 }
