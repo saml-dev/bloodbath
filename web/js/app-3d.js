@@ -1066,8 +1066,8 @@ async function main() {
     const state = {
       seq,
       startedAt: performance.now(),
-      minMs: 1120,
-      maxWaitMs: 3600,
+      minMs: 2120,
+      maxWaitMs: 4200,
       prepared: null,
       settled: false,
       exiting: false,
@@ -1404,15 +1404,15 @@ async function main() {
     // Advance slow-mo time dilation curve during the final-kill transition
     if (finishState) {
       const elapsed = performance.now() - finishState.startedAt;
-      if (elapsed < 75) {
+      if (elapsed < 85) {
         slowMoScale = 0.03;
-      } else if (elapsed < 860) {
-        const u = (elapsed - 75) / 785;
-        slowMoScale = 0.09 + u * u * 0.15;
+      } else if (elapsed < 1700) {
+        const u = (elapsed - 85) / 1615;
+        slowMoScale = 0.08 + u * u * 0.14;
       } else {
-        slowMoScale = 0.24 + Math.min(1, (elapsed - 860) / 420) * 0.14;
+        slowMoScale = 0.22 + Math.min(1, (elapsed - 1700) / 420) * 0.14;
       }
-      if (!finishState.exiting && finishState.settled && elapsed >= finishState.minMs - 170) {
+      if (!finishState.exiting && finishState.settled && elapsed >= finishState.minMs - 200) {
         finishState.exiting = true;
         finishBannerEl?.classList.add('is-exiting');
       }
