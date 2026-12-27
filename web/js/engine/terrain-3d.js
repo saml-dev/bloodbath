@@ -487,7 +487,9 @@ void main() {
   float cragRidge = abs(ridgeNoise - 0.5) * 2.0;
   float alpineRockMask = smoothstep(0.56, 0.74, h + (ridgeNoise - 0.5) * 0.06);
   vec3 volcanicSlope = mix(vec3(0.24, 0.22, 0.25), vec3(0.38, 0.31, 0.27), clamp(0.35 + 0.65 * cragRidge, 0.0, 1.0));
-  albedo = mix(albedo, volcanicSlope, alpineRockMask * 0.92);
+  // Scatter basalt down the cone's toes, including on seeds with low grassy foothills.
+  float apron = 1.0 - smoothstep(8.5, 12.2, length(wpXZ) + (ridgeNoise - 0.5) * 3.0);
+  albedo = mix(albedo, volcanicSlope, max(alpineRockMask, apron) * 0.92);
   float snowMask = 0.0;
 
   // Subtle shoreline sea-foam ribbon kissing the wet sand
@@ -599,7 +601,7 @@ void main() {
   float sunVis = mix(1.0, 0.68, cloudShadow);
 
   // Cavity AO softens crevices, valleys, and cliff toes
-  float ao = computeCavityAO(vGrid, h);
+  float ao = computeCavityAO(vGrid, h) * (1.0 - 0.36 * apron);
 
   // Cool sky zenith bounce + warm turf/earth ground bounce
   float hemi = N.y * 0.5 + 0.5;

@@ -277,13 +277,36 @@ function intersectAABB(ox, oy, oz, dx, dy, dz, minX, minY, minZ, maxX, maxY, max
   return tMax >= 0 ? [Math.max(0, tMin), tMax] : null;
 }
 
+// Two-sided Möller–Trumbore intersection with the world-space landmark mesh.
+// Test the actual triangles so even grazing rays catch the tips of the rim.
+function raycastMesh(p, ox, oy, oz, dx, dy, dz) {
+  let nearest = Infinity;
+  for (let i = 0; i < p.length; i += 9) {
+    const ax = p[i], ay = p[i + 1], az = p[i + 2];
+    const ux = p[i + 3] - ax, uy = p[i + 4] - ay, uz = p[i + 5] - az;
+    const vx = p[i + 6] - ax, vy = p[i + 7] - ay, vz = p[i + 8] - az;
+    const px = dy * vz - dz * vy, py = dz * vx - dx * vz, pz = dx * vy - dy * vx;
+    const det = ux * px + uy * py + uz * pz;
+    if (Math.abs(det) < 1e-8) continue;
+    const tx = ox - ax, ty = oy - ay, tz = oz - az;
+    const u = (tx * px + ty * py + tz * pz) / det;
+    if (u < -1e-6 || u > 1.000001) continue;
+    const qx = ty * uz - tz * uy, qy = tz * ux - tx * uz, qz = tx * uy - ty * ux;
+    const v = (dx * qx + dy * qy + dz * qz) / det;
+    if (v < -1e-6 || u + v > 1.000001) continue;
+    const t = (vx * qx + vy * qy + vz * qz) / det;
+    if (t > 0 && t < nearest) nearest = t;
+  }
+  return nearest;
+}
+
 /**
  * Raycast from screen coordinates (sx, sy) against the bilinear terrain heightmap
  * with binary-search refinement and a sea-plane fallback at Y = SEA_LEVEL * HEIGHT_SCALE.
  *
  * Returns { gx, gy, x, y, z, hitTerrain } or null if no valid intersection.
  */
-export function raycastIsland(invVP, sx, sy, viewW, viewH, gridFloat) {
+export function raycastIsland(invVP, sx, sy, viewW, viewH, gridFloat, landmark = null) {
   if (!invVP || invVP.length < 16 || !Number.isFinite(viewW) || !Number.isFinite(viewH) || viewW <= 0 || viewH <= 0) {
     return null;
   }
@@ -303,6 +326,7 @@ export function raycastIsland(invVP, sx, sy, viewW, viewH, gridFloat) {
   if (len < 1e-8) return null;
   dx /= len; dy /= len; dz /= len;
 
+  const meshT = landmark ? raycastMesh(landmark.positions, ox, oy, oz, dx, dy, dz) : Infinity;
   const hasGrid = gridFloat && gridFloat.length >= GRID_SIZE * GRID_SIZE * GRID_STRIDE;
 
   if (hasGrid) {
@@ -312,10 +336,10 @@ export function raycastIsland(invVP, sx, sy, viewW, viewH, gridFloat) {
       WORLD_HALF, HEIGHT_SCALE + 2.0, WORLD_HALF
     );
 
-    if (slab) {
+    if (slab && slab[0] < meshT) {
       const invWS = 1.0 / WORLD_SCALE;
       const tStart = slab[0];
-      const tEnd = slab[1];
+      const tEnd = Math.min(slab[1], meshT);
       const step = 0.35;
       let prevT = tStart;
       let prevDiff = (oy + dy * prevT) - sampleTerrainHeight(gridFloat, (ox + dx * prevT) * invWS + HALF_GRID, (oz + dz * prevT) * invWS + HALF_GRID) * HEIGHT_SCALE;
@@ -366,6 +390,11 @@ export function raycastIsland(invVP, sx, sy, viewW, viewH, gridFloat) {
         if (clampedT >= tEnd) break;
       }
     }
+  }
+
+  if (meshT < Infinity) {
+    const x = ox + dx * meshT, y = oy + dy * meshT, z = oz + dz * meshT;
+    return { gx: x / WORLD_SCALE + HALF_GRID, gy: z / WORLD_SCALE + HALF_GRID, x, y, z, hitTerrain: true };
   }
 
   // Fallback: intersect horizontal sea plane at Y = SEA_LEVEL * HEIGHT_SCALE

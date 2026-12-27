@@ -28,7 +28,7 @@ function copyWebAssets() {
         "js/app-3d.js",
         "js/wasm-battle-bridge.js",
         "js/engine",
-        "js/models",
+        "js/models", // Recursive, including js/models/volcano-model.js
         "js/vfx",
         "js/audio/battle-audio.js",
         "js/ui",

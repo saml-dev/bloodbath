@@ -289,7 +289,8 @@ function createProgram(gl, vsSrc, fsSrc) {
   return program;
 }
 
-export function createCombatSparksVfx(gl) {
+export function createCombatSparksVfx(gl, volcanoSurface = null) {
+  const volcanoHeightAt = volcanoSurface?.heightAt || null;
   // Defensive fallback if WebGL2 context is unavailable
   const noop = {
     sampleSim() {},
@@ -420,7 +421,10 @@ export function createCombatSparksVfx(gl) {
     const h1 = h01 + (h11 - h01) * fx;
     let h = h0 + (h1 - h0) * fy;
     if (!(h >= SEA_LEVEL)) h = SEA_LEVEL;
-    return h * HEIGHT_SCALE;
+    const terrainY = h * HEIGHT_SCALE;
+    return volcanoHeightAt
+      ? Math.max(terrainY, volcanoHeightAt((gx - WORLD_HALF) * WORLD_SCALE, (gy - WORLD_HALF) * WORLD_SCALE))
+      : terrainY;
   }
 
   function emit(

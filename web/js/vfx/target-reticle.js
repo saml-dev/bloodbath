@@ -1,3 +1,5 @@
+import { VOLCANO_GLSL } from '../models/volcano-model.js?v=56';
+
 // Terrain-hugging 3D ground targeting reticle for Polis powers.
 // Pure WebGL2, zero external dependencies.
 
@@ -21,6 +23,7 @@ layout(location = 0) in vec3 aPolar;
 
 uniform mat4 uVP;
 uniform sampler2D uHeightTex;
+${VOLCANO_GLSL}
 uniform vec2 uCenterGrid;
 uniform float uRadiusGrid;
 uniform float uTime;
@@ -37,7 +40,8 @@ const float TAU = 6.283185307179586;
 
 float sampleH(vec2 g) {
   vec2 uv = clamp(g, vec2(0.5), vec2(63.5)) / 64.0;
-  return texture(uHeightTex, uv).r;
+  float cone = volcanoHeight((g - 32.0) * ${WORLD_SCALE.toFixed(2)});
+  return max(texture(uHeightTex, uv).r, cone / uHeightScale);
 }
 
 void main() {
@@ -304,7 +308,7 @@ function buildReticleGeometry() {
  *   dispose: () => void,
  * }}
  */
-export function createTargetReticle(gl) {
+export function createTargetReticle(gl, volcanoTex = null) {
   if (!gl) {
     return {
       render() {},
@@ -316,6 +320,7 @@ export function createTargetReticle(gl) {
   const uniforms = {
     uVP: gl.getUniformLocation(program, 'uVP'),
     uHeightTex: gl.getUniformLocation(program, 'uHeightTex'),
+    uVolcano: gl.getUniformLocation(program, 'uVolcano'),
     uCenterGrid: gl.getUniformLocation(program, 'uCenterGrid'),
     uRadiusGrid: gl.getUniformLocation(program, 'uRadiusGrid'),
     uTime: gl.getUniformLocation(program, 'uTime'),
@@ -369,6 +374,9 @@ export function createTargetReticle(gl) {
     gl.useProgram(program);
     gl.bindVertexArray(vao);
 
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, volcanoTex);
+    gl.uniform1i(uniforms.uVolcano, 1);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, heightTex);
     gl.uniform1i(uniforms.uHeightTex, 0);

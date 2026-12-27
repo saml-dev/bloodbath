@@ -1,3 +1,5 @@
+import { MAGMA_Y } from '../models/volcano-model.js?v=56';
+
 /**
  * Instanced WebGL2 3D world-prop renderer for POLIS 3D Studio.
  * Zero external dependencies. Conforms to CONTRACT_3D.md.
@@ -35,6 +37,7 @@ const BLDG_ROCK = 6;
 const ANIM_LAND = 0;
 const ANIM_BOAT = 1;
 const ANIM_CLOUD = 2;
+const ANIM_VOLCANO = 3;
 
 // Cheerful tropical island village palette (no warring teams!)
 const OWNER_COLORS = [
@@ -160,7 +163,7 @@ void main() {
     pos.y += heave;
     nrm = rotX(nrm, cp, sp);
     nrm = rotZ(nrm, cr, sr);
-  } else {
+  } else if (uAnimMode == ${ANIM_CLOUD}) {
     // Cloud: soft gentle breathing puff
     float puff = 1.0 + sin(uTime * 0.45 + phase) * 0.025;
     pos.x *= puff;
@@ -203,6 +206,7 @@ precision highp float;
 precision highp int;
 
 uniform vec3 uEye;
+uniform float uHeat;
 uniform float uTime;
 uniform int uAnimMode;
 
@@ -235,6 +239,28 @@ void main() {
     vec3 lit = mix(vec3(0.74, 0.84, 0.96), vec3(1.02, 0.99, 0.94), clamp(up * 0.72 + ndl * 0.42, 0.0, 1.0));
     float rim = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0001, 1.0), 2.5) * 0.14;
     col = vColor * lit + vec3(0.95, 0.98, 1.0) * rim;
+  } else if (uAnimMode == ${ANIM_VOLCANO} && vPartId > 7.5) {
+    vec2 p = vWorldPos.xz;
+    float y = vWorldPos.y - ${MAGMA_Y};
+    float pulse = 0.94 + 0.06 * sin(uTime * 3.6 + dot(p, vec2(1.5, 0.8)));
+    if (vPartId < 8.5) {
+      // Drifting crust breaks into bright channels over the molten pool.
+      vec2 q = p * 2.6 + sin(p.yx * 1.8 + uTime * vec2(0.9, -0.6)) * 0.65;
+      float flow = sin(q.x + uTime) + cos(q.y - uTime * 0.7) + sin(q.x + q.y - uTime * 1.2);
+      float channel = 1.0 - smoothstep(0.08, 0.42, abs(flow));
+      float heat = clamp(1.02 - length(p) * 0.21 + flow * 0.12 + channel * 0.48, 0.0, 1.0);
+      col = mix(vec3(0.66, 0.036, 0.018), vec3(1.35, 0.32, 0.012), smoothstep(0.0, 0.56, heat));
+      col += vec3(0.2, 0.56, 0.16) * smoothstep(0.52, 1.0, heat);
+      col *= pulse * vec3(sqrt(uHeat), uHeat, uHeat);
+    } else if (vPartId < 9.5) {
+      // The walls face inward. Only the lower facets catch strong light from below.
+      float bounce = exp(-max(y, 0.0) * 1.62) * (0.75 + N.y * 0.65);
+      col = vColor * (0.58 + 0.36 * max(dot(N, SUN_DIR), 0.0));
+      col += vec3(1.35, 0.25, 0.025) * bounce * pulse * uHeat;
+    } else {
+      float flow = 0.82 + 0.18 * sin(y * 3.0 + uTime * 4.0 + p.x);
+      col = vColor * vec3(1.3, flow, 1.0) * pulse * uHeat;
+    }
   } else if (isEmissive > 0.5) {
     // Warm cozy glowing windows, hearth lights, and watchtower braziers
     col = vColor * 1.28 + vec3(0.12, 0.06, 0.01);
@@ -498,8 +524,10 @@ export function createProps3D(gl, models) {
   const uEye = gl.getUniformLocation(program, 'uEye');
   const uTime = gl.getUniformLocation(program, 'uTime');
   const uAnimMode = gl.getUniformLocation(program, 'uAnimMode');
+  const uHeat = gl.getUniformLocation(program, 'uHeat');
 
   const batches = {
+    volcano: createPropBatch(gl, m.volcano, 1, ANIM_VOLCANO),
     pine: createPropBatch(gl, m.pine, 512, ANIM_LAND),
     oak: createPropBatch(gl, m.oak, 512, ANIM_LAND),
     cottage: createPropBatch(gl, m.cottage, 256, ANIM_LAND),
@@ -511,6 +539,10 @@ export function createProps3D(gl, models) {
     cloud: createPropBatch(gl, m.cloud, CLOUD_COUNT, ANIM_CLOUD),
   };
 
+  // The cone never moves or changes topology across resets and replays.
+  pushInstance(batches.volcano, 0, 0, 0, 1, 0, 0, 0, 0, OWNER_COLORS[0]);
+  uploadBatch(gl, batches.volcano);
+  let eruptionTime = null;
   let partyList = [];
   function setPartyTotems(list) {
     partyList = Array.isArray(list) ? list : [];
@@ -588,6 +620,8 @@ export function createProps3D(gl, models) {
         const bldg = Math.round(gridFloat[idx + G_BLDG]);
         if (bldg < BLDG_PINE || bldg > BLDG_ROCK) continue; // skips 0 (none) & 7 (crater)
 
+        // Leave the ridges clear. Keep rocks and trees at the foot of the cone.
+        if (batches.volcano && (gx - HALF_GRID) ** 2 + (gy - HALF_GRID) ** 2 < 6.3 ** 2) continue;
         const hBase = gridFloat[idx + G_HEIGHT];
         if (!(hBase > SEA_LEVEL)) continue; // skip flooded/submerged/NaN tiles
 
@@ -814,7 +848,7 @@ export function createProps3D(gl, models) {
     gl.drawArraysInstanced(gl.TRIANGLES, 0, batch.vertexCount, batch.count);
   }
 
-  function render(vp, eye, timeSec) {
+  function render(vp, eye, timeSec, volcanoSpent = false) {
     if (!vp) return;
     const t = Number.isFinite(timeSec) ? timeSec : 0;
     const ex = eye ? eye[0] : 0;
@@ -835,6 +869,11 @@ export function createProps3D(gl, models) {
     gl.uniformMatrix4fv(uVP, false, vp);
     gl.uniform3f(uEye, ex, ey, ez);
     gl.uniform1f(uTime, t);
+    if (!volcanoSpent) eruptionTime = null;
+    else if (eruptionTime === null) eruptionTime = t;
+    const heat = volcanoSpent ? 0.60 + 1.15 * Math.exp(-(t - eruptionTime) * 0.8) : 1.0;
+    gl.uniform1f(uHeat, heat);
+    drawBatch(batches.volcano);
 
     for (let i = 0; i < landBatchList.length; i++) {
       drawBatch(landBatchList[i]);
@@ -848,7 +887,18 @@ export function createProps3D(gl, models) {
     if (prevBlend) gl.enable(gl.BLEND);
   }
 
+  function dispose() {
+    for (const batch of Object.values(batches)) {
+      if (!batch) continue;
+      for (const buf of batch.staticBuffers) gl.deleteBuffer(buf);
+      gl.deleteBuffer(batch.instBuf);
+      gl.deleteVertexArray(batch.vao);
+    }
+    gl.deleteProgram(program);
+  }
+
   return {
+    dispose,
     syncFromGrid,
     setPartyTotems,
     render,

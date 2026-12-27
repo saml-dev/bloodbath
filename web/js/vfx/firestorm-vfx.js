@@ -257,7 +257,8 @@ function fract(v) {
  * @param {WebGL2RenderingContext} gl
  * @returns {{ render: (vp: Float32Array|number[], camRight: Float32Array|number[], camUp: Float32Array|number[], gridFloat: Float32Array, timeSec: number) => void, dispose: () => void }}
  */
-export function createFirestormVfx(gl) {
+export function createFirestormVfx(gl, volcanoSurface = null) {
+  const volcanoHeightAt = volcanoSurface?.heightAt || null;
   if (!gl) {
     throw new Error("createFirestormVfx requires a WebGL2RenderingContext");
   }
@@ -387,7 +388,8 @@ export function createFirestormVfx(gl) {
 
       const cellX = (gx - HALF_GRID) * WORLD_SCALE;
       const cellZ = (gy - HALF_GRID) * WORLD_SCALE;
-      const baseY = Math.max(height, SEA_LEVEL) * HEIGHT_SCALE;
+      const terrainY = Math.max(height, SEA_LEVEL) * HEIGHT_SCALE;
+      const baseY = volcanoHeightAt ? Math.max(terrainY, volcanoHeightAt(cellX, cellZ)) : terrainY;
 
       const tileSeed = hashFloat(i * 17 + 3);
 

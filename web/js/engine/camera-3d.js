@@ -592,13 +592,19 @@ export function createCamera3D(canvas, options = {}) {
     const sinY = Math.sin(state.yaw);
     const cosY = Math.cos(state.yaw);
 
-    let ex = state.tx + state.dist * cosP * sinY;
-    let ey = state.ty + state.dist * sinP;
-    let ez = state.tz + state.dist * cosP * cosY;
-
+    // Lift both eye and target together as the player zooms into the caldera.
+    // Fade back to normal ground framing when panning away or zooming out.
+    const close = clamp((58 - state.dist) / 36, 0, 1);
+    const central = clamp((21 - Math.hypot(state.tx, state.tz)) / 17, 0, 1);
+    const lift = (finiteOr(options?.summitY, state.ty) - state.ty)
+      * close * close * (3 - 2 * close) * central * central * (3 - 2 * central);
     let tx = state.tx;
-    let ty = state.ty;
+    let ty = state.ty + lift;
     let tz = state.tz;
+
+    let ex = tx + state.dist * cosP * sinY;
+    let ey = ty + state.dist * sinP;
+    let ez = tz + state.dist * cosP * cosY;
 
     // Keep camera eye above ocean plane when swooping down low
     if (ey < MIN_EYE_Y) {

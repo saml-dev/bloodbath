@@ -12,13 +12,14 @@ import {
   sampleTerrainHeight,
   raycastIsland,
   projectPoint,
-} from './engine/math3d.js';
+} from './engine/math3d.js?v=56';
 
 import { buildIslanderGeometry } from './models/islander-model.js';
 import { buildTikiTotemGeometry } from './models/tiki-totem-model.js';
 import { buildCottageGeometry } from './models/cottage-model.js';
 import { buildPineTreeGeometry } from './models/pine-tree-model.js';
 import { buildOakTreeGeometry } from './models/oak-tree-model.js';
+import { buildVolcanoGeometry, createVolcanoSurface, VOLCANO_ORIGIN } from './models/volcano-model.js?v=56';
 import { buildRockGeometry } from './models/rock-cliff-model.js';
 import { buildSailboatGeometry } from './models/dock-boat-model.js';
 import { buildCloudGeometry } from './models/cloud-model.js';
@@ -26,20 +27,20 @@ import { buildMeteorGeometry } from './models/meteor-model.js';
 import { buildIceCrystalGeometry } from './models/ice-crystal-model.js';
 import { buildBannerGeometry } from './models/banner-flag-model.js';
 
-import { createTerrain3D } from './engine/terrain-3d.js?v=44';
+import { createTerrain3D } from './engine/terrain-3d.js?v=56';
 import { createWaterSky3D } from './engine/water-sky-3d.js';
-import { createWarriors3D } from './engine/warriors-3d.js?v=27';
-import { createProps3D } from './engine/props-3d.js';
-import { createCamera3D } from './engine/camera-3d.js?v=21';
+import { createWarriors3D } from './engine/warriors-3d.js?v=56';
+import { createProps3D } from './engine/props-3d.js?v=56';
+import { createCamera3D } from './engine/camera-3d.js?v=56';
 
 import { createMeteorVfx } from './vfx/meteor-vfx.js?v=49';
 import { createVortexVfx } from './vfx/vortex-vfx.js?v=26';
 import { createLightningVfx } from './vfx/lightning-vfx.js?v=30';
 import { createFreezeVfx } from './vfx/freeze-vfx.js';
-import { createFirestormVfx } from './vfx/firestorm-vfx.js';
+import { createFirestormVfx } from './vfx/firestorm-vfx.js?v=56';
 import { createReinforceVfx } from './vfx/reinforce-vfx.js';
-import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=52';
-import { createTargetReticle } from './vfx/target-reticle.js';
+import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=56';
+import { createTargetReticle } from './vfx/target-reticle.js?v=56';
 
 import { createBattleAudio } from './audio/battle-audio.js?v=53';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
@@ -176,6 +177,7 @@ async function main() {
     pine: buildPineTreeGeometry(),
     oak: buildOakTreeGeometry(),
     rock: buildRockGeometry(),
+    volcano: buildVolcanoGeometry(),
     sailboat: buildSailboatGeometry(),
     cloud: buildCloudGeometry(),
     meteor: buildMeteorGeometry(),
@@ -186,17 +188,18 @@ async function main() {
   // 3. Initialize Core WebGL2 3D Engine & All 3D VFX Systems
   const terrain = createTerrain3D(gl);
   const waterSky = createWaterSky3D(gl);
-  const islanders = createWarriors3D(gl, models.islander);
+  const volcano = createVolcanoSurface(gl, models.volcano);
+  const islanders = createWarriors3D(gl, models.islander, volcano.texture);
   const props = createProps3D(gl, models);
 
   const meteorVfx = createMeteorVfx(gl, models.meteor);
   const vortexVfx = createVortexVfx(gl);
   const lightningVfx = createLightningVfx(gl);
   const freezeVfx = createFreezeVfx(gl, models.ice);
-  const firestormVfx = createFirestormVfx(gl);
+  const firestormVfx = createFirestormVfx(gl, volcanoSurface);
   const spawnBeamVfx = createReinforceVfx(gl, models.banner);
-  const popSparks = createCombatSparksVfx(gl);
-  const targetReticle = createTargetReticle(gl);
+  const popSparks = createCombatSparksVfx(gl, volcanoSurface);
+  const targetReticle = createTargetReticle(gl, volcano.texture);
 
   const celebrationFx = createCelebrationFx(fxCanvas);
   const audio = createBattleAudio();
@@ -393,7 +396,8 @@ async function main() {
   function worldCoordsForGrid(gx, gy, sampleOffset = 0) {
     const { grid } = sim.views();
     const h = Math.max(sampleTerrainHeight(grid, gx + sampleOffset, gy + sampleOffset), SEA_LEVEL);
-    return { wx: (gx - 32) * WORLD_SCALE, wy: h * HEIGHT_SCALE, wz: (gy - 32) * WORLD_SCALE };
+    const wx = (gx - 32) * WORLD_SCALE, wz = (gy - 32) * WORLD_SCALE;
+    return { wx, wy: Math.max(h * HEIGHT_SCALE, volcano.heightAt(wx, wz)), wz };
   }
 
   function fire3DCelebrationBeams() {
@@ -771,8 +775,8 @@ async function main() {
           const vgy = meta[vb + 2] * 0.01;
           const vh = Math.max(sampleTerrainHeight(grid, vgx, vgy), SEA_LEVEL);
           p.wx = (vgx - 32) * WORLD_SCALE;
-          p.wy = vh * HEIGHT_SCALE;
           p.wz = (vgy - 32) * WORLD_SCALE;
+          p.wy = Math.max(vh * HEIGHT_SCALE, volcano.heightAt(p.wx, p.wz));
         }
       }
 
@@ -1027,6 +1031,7 @@ async function main() {
 
   // 6. Camera + Buttons + Tactile Vector Toy Dock
   const camera = createCamera3D(glCanvas, {
+    summitY: VOLCANO_ORIGIN.wy,
     onTap: (cx, cy) => {
       if (leaderboard.isOpen() || replayState) return;
       if (activePower === 0 || !lastMatrices) return;
@@ -1038,6 +1043,7 @@ async function main() {
         rect.width,
         rect.height,
         sim.views().grid,
+        models.volcano,
       );
       if (hit) triggerPower(activePower, hit.gx, hit.gy);
     },
@@ -1054,6 +1060,7 @@ async function main() {
         rect.width,
         rect.height,
         sim.views().grid,
+        models.volcano,
       );
     },
   });
@@ -1136,13 +1143,12 @@ async function main() {
 
       const { tx, ty } = volley.targets.pop();
       const target = worldCoordsForGrid(tx, ty, TERRAIN_TEXEL_OFFSET);
-      const origin = worldCoordsForGrid(32, 32, TERRAIN_TEXEL_OFFSET);
       const spawnSeq = localResetSeq;
       audio.playMeteorLaunch();
       meteorVfx.spawn(target.wx, target.wy, target.wz, 0.83 + Math.random() * 0.11, () => {
         if (spawnSeq !== localResetSeq || runState !== 'running' || replayState) return;
         firePowerVisualsAndSim(3, 0, tx, ty, false, true, false);
-      }, origin, volley.first);
+      }, VOLCANO_ORIGIN, volley.first);
       volley.first = false;
       volley.delay += 0.12 + Math.random() * 0.06;
       if (!volley.targets.length) volcanoVolleys.splice(i, 1);
@@ -1218,10 +1224,9 @@ async function main() {
         audio.playMeteorLaunch();
         if (isVolcano) {
           const target = worldCoordsForGrid(gx, gy, TERRAIN_TEXEL_OFFSET);
-          const origin = worldCoordsForGrid(32, 32, TERRAIN_TEXEL_OFFSET);
           const first = !replayState.volcanoFirstShown;
           replayState.volcanoFirstShown = true;
-          meteorVfx.spawn(target.wx, target.wy, target.wz, flightSec, () => {}, origin, first);
+          meteorVfx.spawn(target.wx, target.wy, target.wz, flightSec, () => {}, VOLCANO_ORIGIN, first);
         } else {
           const target = worldCoordsForGrid(gx, gy);
           meteorVfx.spawn(target.wx, target.wy, target.wz, flightSec, () => {});
@@ -1367,8 +1372,7 @@ async function main() {
         if ((pRaw & 0xfff) > 0) {
           const pgx = meta[pb + 1] * 0.01;
           const pgy = meta[pb + 2] * 0.01;
-          const ph = Math.max(sampleTerrainHeight(grid, pgx, pgy), SEA_LEVEL) * HEIGHT_SCALE;
-          const pt = { wx: (pgx - 32) * WORLD_SCALE, wy: ph, wz: (pgy - 32) * WORLD_SCALE };
+          const pt = worldCoordsForGrid(pgx, pgy);
           activeParties.push(pt);
           if ((pRaw & 0x1000) !== 0) ravePartyPos = pt;
         }
@@ -1466,7 +1470,7 @@ async function main() {
 
     waterSky.renderSky(timeSec, flashAmt);
     terrain.render(vp, eye, timeSec, flashAmt);
-    props.render(vp, eye, timeSec);
+    props.render(vp, eye, timeSec, meta[31] !== 0);
     waterSky.renderWater(vp, eye, heightTex, timeSec);
     islanders.render(vp, eye, heightTex, agents, NUM_AGENTS, timeSec, subTick, camera.state.dist, raveSmooth, lastFewSmooth);
 
@@ -1487,8 +1491,8 @@ async function main() {
         const base = VORTEX_META_BASE + k * 3;
         const vxGrid = meta[base + 1] * 0.01;
         const vyGrid = meta[base + 2] * 0.01;
-        const vh = Math.max(sampleTerrainHeight(grid, vxGrid, vyGrid), SEA_LEVEL) * HEIGHT_SCALE;
-        vortexVfx.render(vp, camRight, camUp, (vxGrid - 32) * WORLD_SCALE, vh, (vyGrid - 32) * WORLD_SCALE, vr, timeSec + k * 2.17, vortexElemArr[k]);
+        const { wx, wy, wz } = worldCoordsForGrid(vxGrid, vyGrid);
+        vortexVfx.render(vp, camRight, camUp, wx, wy, wz, vr, timeSec + k * 2.17, vortexElemArr[k]);
       }
     }
     meteorVfx.render(vp, camRight, camUp, timeSec);

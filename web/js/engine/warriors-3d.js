@@ -1,3 +1,5 @@
+import { VOLCANO_GLSL } from '../models/volcano-model.js?v=56';
+
 /**
  * POLIS 3D Studio — 10,000-Instance 3D Articulated Sword-and-Shield Warrior Renderer
  *
@@ -97,6 +99,7 @@ layout(location = 2) in vec4 aInfo;   // (kingdom, state, alive, tag)
 
 uniform mat4 uVP;
 uniform sampler2D uHeightTex;
+${VOLCANO_GLSL}
 uniform float uTime;
 uniform float uSubTick;
 
@@ -109,7 +112,8 @@ const float HEIGHT_SCALE = ${HEIGHT_SCALE_VAL.toFixed(2)};
 const float TEX_STEP = 1.0 / 64.0;
 
 float sampleH(vec2 uv) {
-  return texture(uHeightTex, clamp(uv, vec2(0.002), vec2(0.998))).r * HEIGHT_SCALE;
+  float ground = texture(uHeightTex, clamp(uv, vec2(0.002), vec2(0.998))).r * HEIGHT_SCALE;
+  return max(ground, volcanoHeight((uv * 64.0 - 32.0) * WORLD_SCALE));
 }
 
 void main() {
@@ -222,6 +226,7 @@ layout(location = 5) in vec4 aInfo;   // (kingdom, state, alive, tag)
 
 uniform mat4 uVP;
 uniform sampler2D uHeightTex;
+${VOLCANO_GLSL}
 uniform float uTime;
 uniform float uSubTick;
 uniform float uBaseScale;
@@ -494,7 +499,9 @@ void main() {
   // Swimmers & flying islanders stay cleanly above the turquoise sea surface (0.28 * HEIGHT_SCALE)!
   float groundY = max(rawH, (isSwimming || isAirborne) ? 0.28 : 0.0) * HEIGHT_SCALE;
 
-  vec3 worldPos = vec3((gx - 32.0) * WORLD_SCALE, groundY + airLift, (gy - 32.0) * WORLD_SCALE) + pos;
+  vec2 xz = (vec2(gx, gy) - 32.0) * WORLD_SCALE;
+  groundY = max(groundY, volcanoHeight(xz));
+  vec3 worldPos = vec3(xz.x, groundY + airLift, xz.y) + pos;
 
   vNormal = norm;
   vWorldPos = worldPos;
@@ -770,7 +777,7 @@ function analyzeWarriorRig(geom) {
  * @param {WebGL2RenderingContext} gl
  * @param {{ positions: Float32Array, normals: Float32Array, colors: Float32Array, partIds: Float32Array, vertexCount: number }} warriorGeom
  */
-export function createWarriors3D(gl, warriorGeom) {
+export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
   const noop = { render() {}, dispose() {} };
   if (!gl || !warriorGeom || !warriorGeom.positions) {
     console.warn('[warriors-3d] Missing gl context or warriorGeom; returning no-op renderer.');
@@ -841,6 +848,7 @@ export function createWarriors3D(gl, warriorGeom) {
   // Upload static constant rig uniforms once
   gl.useProgram(warriorProgram);
   gl.uniform1i(wLoc.uHeightTex, 0);
+  gl.uniform1i(gl.getUniformLocation(warriorProgram, 'uVolcano'), 1);
   gl.uniform1f(wLoc.uBaseScale, rig.baseScale);
   gl.uniform3fv(wLoc.uHipPivotL, rig.hipPivotL);
   gl.uniform3fv(wLoc.uHipPivotR, rig.hipPivotR);
@@ -850,6 +858,7 @@ export function createWarriors3D(gl, warriorGeom) {
 
   gl.useProgram(shadowProgram);
   gl.uniform1i(sLoc.uHeightTex, 0);
+  gl.uniform1i(gl.getUniformLocation(shadowProgram, 'uVolcano'), 1);
 
   // Shared streaming instance buffer + pre-allocated alive-only compaction staging buffer (ZERO GC!)
   let capacity = INITIAL_CAPACITY;
@@ -997,6 +1006,8 @@ export function createWarriors3D(gl, warriorGeom) {
     const eyeY = eye && Number.isFinite(eye[1]) ? eye[1] : 45.0;
     const eyeZ = eye && Number.isFinite(eye[2]) ? eye[2] : 45.0;
 
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, volcanoTex);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, heightTex || null);
 
