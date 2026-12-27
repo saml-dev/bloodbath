@@ -42,10 +42,10 @@ import { createReinforceVfx } from './vfx/reinforce-vfx.js';
 import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=56';
 import { createTargetReticle } from './vfx/target-reticle.js?v=56';
 
-import { createBattleAudio } from './audio/battle-audio.js?v=53';
+import { createBattleAudio } from './audio/battle-audio.js?v=60';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=42';
-import { createCelebrationFx } from './ui/celebration-fx.js?v=27';
-import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=54';
+import { createCelebrationFx } from './ui/celebration-fx.js?v=60';
+import { createLeaderboardUI, formatRunTime } from './ui/leaderboard-ui.js?v=60';
 
 const NUM_AGENTS = 10000;
 const POWER_RADIUS = {
@@ -212,6 +212,8 @@ async function main() {
   const resetBtn = document.getElementById('btn-reset-island');
   const worldKillLayer = document.getElementById('world-kill-layer');
   const techStats = document.getElementById('tech-stats');
+  const finishBannerEl = document.getElementById('finish-banner');
+  const finishBannerTimeEl = document.getElementById('finish-banner-time');
 
   // Speedrun 10,000 -> 0 Run State & Zero-Lag Local Telemetry Collector
   const POWER_METRIC_KEY = {
@@ -233,7 +235,7 @@ async function main() {
   };
   const DEVICE_KIND = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ? 'mobile' : 'desktop';
 
-  let runState = 'ready'; // 'ready' | 'running' | 'done'
+  let runState = 'ready'; // 'ready' | 'running' | 'finishing' | 'done'
   let runStartMs = 0;
   let runFinalMs = 0;
   let runPowersUsed = 0;
@@ -242,6 +244,14 @@ async function main() {
   let runReplayMoves = [];
   let runReplayOverflowed = false;
   let replayState = null; // active Top-10 replay playback state
+  let finishState = null; // active slow-mo finale state
+  let finishSavedCam = null; // preserved across reveal so Play Again / Replay restores framing
+  let lastDeathGx = 32;
+  let lastDeathGy = 32;
+  let hasLastDeath = false;
+  let slowMoScale = 1.0;
+  let worldTimeSec = 0;
+  let finishShakePulse = 0;
   let localResetSeq = 0;
   const volcanoVolleys = [];
   const MAX_RECORDED_MOVES = 600;
@@ -494,6 +504,7 @@ async function main() {
   function startReplay(entry, replay, speed = 1) {
     if (!replay || !Array.isArray(replay.moves) || replay.moves.length === 0) return;
     localResetSeq += 1;
+    clearFinishSequence(true);
     volcanoVolleys.length = 0;
     meteorVfx.reset();
     vortexSmoothArr.fill(0);
@@ -962,7 +973,7 @@ async function main() {
   }
 
   function triggerPower(powerId, gx, gy) {
-    if (replayState) return;
+    if (replayState || runState === 'finishing') return;
     if (powerId !== 8 && (gx < 3 || gx > 61 || gy < 3 || gy > 61)) return;
     const qx = Math.round(gx * 10) / 10;
     const qy = Math.round(gy * 10) / 10;
@@ -982,8 +993,143 @@ async function main() {
     }
   }
 
+  function clearFinishSequence(restoreCam = false) {
+    if (restoreCam && finishSavedCam) {
+      const s = finishSavedCam;
+      camera.state.targetDist = s.dist;
+      camera.state.targetPitch = s.pitch;
+      camera.state.targetTx = s.tx;
+      camera.state.targetTz = s.tz;
+    }
+    finishSavedCam = null;
+    finishState = null;
+    slowMoScale = 1.0;
+    finishShakePulse = 0;
+    hasLastDeath = false;
+    document.body.classList.remove('is-finishing');
+    if (finishBannerEl) {
+      finishBannerEl.classList.remove('is-active', 'is-exiting');
+      finishBannerEl.setAttribute('aria-hidden', 'true');
+    }
+    celebrationFx.releaseSlowMo();
+  }
+
+  function startFinishSequence(finalMs, powersUsed, replayPayload, runToken) {
+    const seq = localResetSeq;
+    runState = 'finishing';
+    hoverHit = null;
+    if (leaderboard.isOpen()) leaderboard.close();
+
+    // Project the final dying villager onto #fx-canvas for the crimson shockwave origin
+    const gx = hasLastDeath ? lastDeathGx : 32;
+    const gy = hasLastDeath ? lastDeathGy : 32;
+    const killPos = worldCoordsForGrid(gx, gy);
+    let fxX = fxCanvas.width * 0.5;
+    let fxY = fxCanvas.height * 0.48;
+    if (lastMatrices) {
+      const p = projectPoint(lastMatrices.viewProj, killPos.wx, killPos.wy + 1.5, killPos.wz, viewW, viewH);
+      if (p && p.w > 1e-4) {
+        fxX = p.x * dpr;
+        fxY = p.y * dpr;
+      }
+    }
+
+    const savedCam = {
+      dist: camera.state.targetDist,
+      pitch: camera.state.targetPitch,
+      tx: camera.state.targetTx,
+      tz: camera.state.targetTz,
+    };
+    finishSavedCam = savedCam;
+
+    // Subtle heroic push-in toward the final kill while keeping the blood-soaked island framed
+    camera.state.targetDist = Math.max(42, Math.min(savedCam.dist * 0.82, 82));
+    camera.state.targetPitch = Math.max(0.46, savedCam.pitch - 0.14);
+    camera.state.targetTx = savedCam.tx + (killPos.wx - savedCam.tx) * 0.42;
+    camera.state.targetTz = savedCam.tz + (killPos.wz - savedCam.tz) * 0.42;
+    camera.setAutoOrbit(true);
+    finishShakePulse = 0.85;
+
+    audio.playFinalKillSlowMo();
+    celebrationFx.launchSlowMoKill(fxX, fxY);
+
+    document.body.classList.add('is-finishing');
+    if (finishBannerTimeEl) finishBannerTimeEl.textContent = formatRunTime(finalMs);
+    if (finishBannerEl) {
+      finishBannerEl.classList.remove('is-exiting');
+      finishBannerEl.setAttribute('aria-hidden', 'false');
+      // Force transition start from resting scale on next frame
+      void finishBannerEl.offsetWidth;
+      finishBannerEl.classList.add('is-active');
+    }
+
+    const state = {
+      seq,
+      startedAt: performance.now(),
+      minMs: 1120,
+      maxWaitMs: 3600,
+      prepared: null,
+      settled: false,
+      exiting: false,
+      timedOut: false,
+      fallbackFinalMs: finalMs,
+      powersUsed,
+      replayPayload,
+      runToken,
+    };
+    finishState = state;
+
+    leaderboard.prepareRunComplete(finalMs, powersUsed, replayPayload, runToken).then((prepared) => {
+      if (seq !== localResetSeq) return;
+      if (finishState === state) {
+        state.prepared = prepared;
+        state.settled = true;
+        if (prepared?.finalTimeMs && Number.isFinite(prepared.finalTimeMs)) {
+          const formatted = formatRunTime(prepared.finalTimeMs);
+          if (finishBannerTimeEl) finishBannerTimeEl.textContent = formatted;
+          if (timerEl) timerEl.textContent = formatted;
+        }
+        return;
+      }
+      // Late settlement after maxWaitMs timeout: seamlessly refresh the still-open completion modal
+      if (state.timedOut && runState === 'done' && leaderboard.isOpen()) {
+        if (prepared?.finalTimeMs && Number.isFinite(prepared.finalTimeMs) && timerEl) {
+          timerEl.textContent = formatRunTime(prepared.finalTimeMs);
+        }
+        leaderboard.presentPreparedRunComplete(prepared);
+      }
+    });
+  }
+
+  function revealFinishedRun(state) {
+    const prepared = state.prepared;
+    if (!prepared) state.timedOut = true;
+    finishState = null;
+    runState = 'done';
+    document.body.classList.remove('is-finishing');
+    if (finishBannerEl) {
+      finishBannerEl.classList.remove('is-active', 'is-exiting');
+      finishBannerEl.setAttribute('aria-hidden', 'true');
+    }
+    celebrationFx.releaseSlowMo();
+
+    const toPresent = prepared || leaderboard.buildTimeoutFallback(
+      state.fallbackFinalMs,
+      state.powersUsed,
+      state.replayPayload,
+      state.runToken,
+    );
+    const res = leaderboard.presentPreparedRunComplete(toPresent);
+    if (!res?.projectedTop10) {
+      celebrationFx.launchClear();
+      audio.playVictory();
+    }
+  }
+
   function resetIslandRun() {
     localResetSeq += 1;
+    clearFinishSequence(true);
+    celebrationFx.stop();
     volcanoVolleys.length = 0;
     meteorVfx.reset();
     vortexSmoothArr.fill(0);
@@ -1033,7 +1179,7 @@ async function main() {
   const camera = createCamera3D(glCanvas, {
     summitY: VOLCANO_ORIGIN.wy,
     onTap: (cx, cy) => {
-      if (leaderboard.isOpen() || replayState) return;
+      if (leaderboard.isOpen() || replayState || runState === 'finishing') return;
       if (activePower === 0 || !lastMatrices) return;
       const rect = glCanvas.getBoundingClientRect();
       const hit = raycastIsland(
@@ -1048,7 +1194,7 @@ async function main() {
       if (hit) triggerPower(activePower, hit.gx, hit.gy);
     },
     onHover: (cx, cy) => {
-      if (cx == null || cy == null || activePower === 0 || !lastMatrices || leaderboard.isOpen() || replayState) {
+      if (cx == null || cy == null || activePower === 0 || !lastMatrices || leaderboard.isOpen() || replayState || runState === 'finishing') {
         hoverHit = null;
         return;
       }
@@ -1068,6 +1214,7 @@ async function main() {
   camera.setAutoOrbit(true);
 
   leaderboardBtn?.addEventListener('click', () => {
+    if (runState === 'finishing') return;
     leaderboard.openLeaderboard();
   });
 
@@ -1095,6 +1242,7 @@ async function main() {
 
   const powerDock = createPowerDock3D(document.getElementById('power-dock-host'), {
     onSelectPower: (id) => {
+      if (runState === 'finishing') return;
       activePower = id;
       audio.playSelectPower();
     },
@@ -1251,8 +1399,34 @@ async function main() {
     const dt = Math.min(0.05, Math.max(0.001, rawDtMs / 1000));
     lastTs = ts;
     fpsEma = fpsEma * 0.92 + (1 / dt) * 0.08;
-    const timeSec = ts * 0.001;
     frameNum += 1;
+
+    // Advance slow-mo time dilation curve during the final-kill transition
+    if (finishState) {
+      const elapsed = performance.now() - finishState.startedAt;
+      if (elapsed < 75) {
+        slowMoScale = 0.03;
+      } else if (elapsed < 860) {
+        const u = (elapsed - 75) / 785;
+        slowMoScale = 0.09 + u * u * 0.15;
+      } else {
+        slowMoScale = 0.24 + Math.min(1, (elapsed - 860) / 420) * 0.14;
+      }
+      if (!finishState.exiting && finishState.settled && elapsed >= finishState.minMs - 170) {
+        finishState.exiting = true;
+        finishBannerEl?.classList.add('is-exiting');
+      }
+      if (elapsed >= finishState.minMs && (finishState.settled || elapsed >= finishState.maxWaitMs)) {
+        revealFinishedRun(finishState);
+      }
+    } else if (slowMoScale < 0.999) {
+      slowMoScale += (1.0 - slowMoScale) * Math.min(1, dt * 5.5);
+      if (slowMoScale > 0.998) slowMoScale = 1.0;
+    }
+
+    const sceneDt = dt * slowMoScale;
+    worldTimeSec += sceneDt;
+    const timeSec = worldTimeSec;
 
     const isReplayWarming = Boolean(replayState && replayState.warmingTicksLeft > 0);
     if (isReplayWarming) {
@@ -1262,7 +1436,7 @@ async function main() {
     const simSpeed = replayState && !replayState.done && replayState.warmingTicksLeft <= 0 ? replayState.speed : 1;
     let stepped = false;
     if (!replayState || replayState.warmingTicksLeft <= 0) {
-      accLocal += dt * 30 * simSpeed;
+      accLocal += sceneDt * 30 * simSpeed;
       let steps = Math.min(replayState ? 4 : 2, Math.floor(accLocal));
       accLocal -= steps;
       while (steps-- > 0) {
@@ -1320,44 +1494,41 @@ async function main() {
       }
     }
 
+    if (stepped) {
+      popSparks.sampleSim(agents, NUM_AGENTS, grid, (ax, ay) => {
+        lastDeathGx = ax;
+        lastDeathGy = ay;
+        hasLastDeath = true;
+        terrain.addBloodSplat(ax, ay, 14);
+      });
+      islanders.syncAgents(agents, NUM_AGENTS);
+    }
+
     // Detect 10,000 -> 0 Speedrun Completion!
     if (!replayState && runState === 'running' && alive === 0) {
-      runState = 'done';
       runFinalMs = Math.max(1200, Math.round(performance.now() - runStartMs));
       const replayPayload = buildReplayPayload();
       flushRunTelemetry(true, false);
+      if (aliveEl) aliveEl.textContent = '0';
       if (timerEl) {
         timerEl.textContent = formatRunTime(runFinalMs);
         timerEl.classList.remove('is-running');
         timerEl.classList.add('is-done');
       }
-      leaderboard.handleRunComplete(runFinalMs, runPowersUsed, replayPayload, currentRunToken).then((res) => {
-        if (!res?.projectedTop10) {
-          celebrationFx.launchClear();
-          audio.playVictory();
-        }
-      });
+      startFinishSequence(runFinalMs, runPowersUsed, replayPayload, currentRunToken);
     }
 
     // Smooth final-survivor spotlight beacon when <= 25 islanders remain
     const targetLastFew = (alive > 0 && alive <= 25) ? 1.0 : 0.0;
     lastFewSmooth += (targetLastFew - lastFewSmooth) * Math.min(1, dt * 6);
 
-    updateVolcanoVolleys(dt);
+    updateVolcanoVolleys(sceneDt);
     for (let v = 0; v < simSpeed; v++) {
-      meteorVfx.update(dt);
-      lightningVfx.update(dt);
-      freezeVfx.update(dt);
-      spawnBeamVfx.update(dt);
-    }
-    if (stepped) {
-      popSparks.sampleSim(agents, NUM_AGENTS, grid, (ax, ay) => {
-        terrain.addBloodSplat(ax, ay, 14);
-      });
-      islanders.syncAgents(agents, NUM_AGENTS);
-    }
-    for (let v = 0; v < simSpeed; v++) {
-      popSparks.update(dt);
+      meteorVfx.update(sceneDt);
+      lightningVfx.update(sceneDt);
+      freezeVfx.update(sceneDt);
+      spawnBeamVfx.update(sceneDt);
+      popSparks.update(sceneDt);
     }
 
     // Sync active Tiki Party Bonfires + Electric Tiki Rave spectacle
@@ -1382,7 +1553,7 @@ async function main() {
     const targetRave = isRaveActive ? 1.0 : 0.0;
     raveSmooth += (targetRave - raveSmooth) * Math.min(1, dt * 6);
 
-    if (ravePartyPos) {
+    if (ravePartyPos && !finishState) {
       if ((ts - lastRaveBeamAt) >= 560) {
         lastRaveBeamAt = ts;
         raveBeamColorIdx = (raveBeamColorIdx + 1) & 3;
@@ -1419,7 +1590,7 @@ async function main() {
     }
 
     // EVERY active Thunder Tornado discharges simultaneous 3D lightning bolts (up to 200 live strikes!)
-    if (stormZapSlots.length > 0 && (ts - lastStormZapAt) >= 220) {
+    if (!finishState && stormZapSlots.length > 0 && (ts - lastStormZapAt) >= 220) {
       lastStormZapAt = ts;
       const boltsPerStorm = stormZapSlots.length <= 8 ? 2 : 1;
       for (let i = 0; i < stormZapSlots.length; i++) {
@@ -1435,7 +1606,7 @@ async function main() {
       }
     }
 
-    if (blizzSlots.length > 0 && (ts - lastBlizzBurstAt) >= 720) {
+    if (!finishState && blizzSlots.length > 0 && (ts - lastBlizzBurstAt) >= 720) {
       lastBlizzBurstAt = ts;
       const count = Math.min(blizzSlots.length, 6);
       for (let i = 0; i < count; i++) {
@@ -1445,7 +1616,8 @@ async function main() {
       }
     }
 
-    const totalShake = Math.min(1.5, meteorVfx.getShake() + lightningVfx.getShake() * 0.65 + (maxVortexSmooth * 0.14));
+    const totalShake = Math.min(1.5, meteorVfx.getShake() + lightningVfx.getShake() * 0.65 + (maxVortexSmooth * 0.14) + finishShakePulse);
+    finishShakePulse = 0;
     const flashAmt = lightningVfx.getFlash();
 
     camera.update(dt, totalShake);

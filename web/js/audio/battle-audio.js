@@ -330,6 +330,19 @@ export function createBattleAudio() {
     strike(t + 0.09, 85, 0.49, 0.16, 0.013);
   });
 
+  function playFinalKillSlowMo() {
+    fadeOut();
+    living = -1;
+    finalKillSlowMoSound();
+  }
+  const finalKillSlowMoSound = cue(0.5, t => {
+    // Deep cinematic sub-drop + descending filtered rush for the final-kill slow-mo beat.
+    boom(t, 1.55, 0.78);
+    drum(t, 64, 0.48);
+    rush(t, 560, 68, 1.18, 0.64, 0.016);
+    strike(t + 0.02, 55, 1.35, 0.24, 0.045);
+  }, Infinity);
+
   function finish(record) {
     return cue(0.6, t => {
       fadeOut();
@@ -444,6 +457,6 @@ export function createBattleAudio() {
     playMeteorLaunch, playMeteorImpact, playLightning, playFreeze, playVortex,
     playFirestorm, playTikiParty, playReset, playFirenado, playThundernado,
     playBlizzardnado, playVolcanoEruption, playIceShatter, playRaveDrop,
-    playSteamQuench, playVictory, playTop10Celebration, playSelectPower,
+    playSteamQuench, playFinalKillSlowMo, playVictory, playTop10Celebration, playSelectPower,
   };
 }

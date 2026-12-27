@@ -297,6 +297,9 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
       return { ok: false, error: data?.error || 'Could not save score.' };
     }
     profile.name = data.name;
+    if (typeof data.xUsername === 'string' && data.xUsername) {
+      xAuth.username = data.xUsername;
+    }
     if (profile.bestMs == null || data.bestMs < profile.bestMs) {
       profile.bestMs = data.bestMs;
     }
@@ -447,14 +450,138 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
   }
 
   /**
-   * Called the instant the player clears 10,000 -> 0!
-   * First-time finishers get the filtered name entry prompt; returning players auto-submit!
+   * Phase 1 (runs silently during the slow-mo finale):
+   * - Returning / X-verified players submit directly in 1 round-trip (zero pre-fetch!).
+   * - First-time anonymous or expired-@X players warm the Top-10 & auth state in parallel.
    */
-  async function handleRunComplete(timeMs, powersUsed, replay = null, runToken = null) {
+  async function prepareRunComplete(timeMs, powersUsed, replay = null, runToken = null) {
     replayFetchSeq += 1;
-    await Promise.all([fetchLeaderboard(), fetchAuthState()]);
-    const projectedRank = estimateProjectedRank(timeMs);
-    const projectedTop10 = projectedRank <= 10;
+
+    const needsAuthCheck = (!profile.name && !xAuth.username)
+      || (profile.name.startsWith('@') && !xAuth.username);
+
+    if (needsAuthCheck) {
+      await Promise.all([fetchLeaderboard(), fetchAuthState()]);
+      // If still unnamed (or expired @handle was cleared by fetchAuthState), show name / X prompt!
+      if (!profile.name && !xAuth.username) {
+        const projectedRank = estimateProjectedRank(timeMs);
+        const projectedTop10 = cachedBoard.top10.length > 0 ? projectedRank <= 10 : true;
+        return {
+          mode: 'first_time',
+          timeMs,
+          finalTimeMs: timeMs,
+          powersUsed,
+          replay,
+          runToken,
+          projectedRank,
+          projectedTop10,
+        };
+      }
+    }
+
+    const activeDisplayName = xAuth.username ? `@${xAuth.username}` : profile.name;
+    try {
+      const [res] = await Promise.all([
+        submitScore(activeDisplayName, timeMs, powersUsed, replay, runToken),
+        fetchAuthState(),
+      ]);
+      if (res.ok) {
+        return {
+          mode: 'done',
+          res,
+          finalTimeMs: res.timeMs || timeMs,
+          powersUsed,
+          projectedTop10: Boolean(res.isTop10),
+          projectedRank: Math.max(1, Math.trunc(Number(res.runRank || res.rank || 1))),
+        };
+      }
+      // If X session expired mid-run, fall back cleanly to the name/X prompt (runToken is still valid!)
+      if (!profile.name && !xAuth.username) {
+        const projectedRank = cachedBoard.top10.length > 0 ? estimateProjectedRank(timeMs) : null;
+        return {
+          mode: 'first_time',
+          timeMs,
+          finalTimeMs: timeMs,
+          powersUsed,
+          replay,
+          runToken,
+          projectedRank,
+          projectedTop10: false,
+        };
+      }
+      return {
+        mode: 'done',
+        res: {
+          isTop10: false,
+          runRank: null,
+          isNewBest: false,
+          error: res.error,
+          top10: cachedBoard.top10,
+        },
+        finalTimeMs: timeMs,
+        powersUsed,
+        projectedTop10: false,
+        projectedRank: null,
+      };
+    } catch {
+      return {
+        mode: 'done',
+        res: {
+          isTop10: false,
+          runRank: null,
+          isNewBest: false,
+          error: 'Could not reach leaderboard.',
+          top10: cachedBoard.top10,
+        },
+        finalTimeMs: timeMs,
+        powersUsed,
+        projectedTop10: false,
+        projectedRank: null,
+      };
+    }
+  }
+
+  /**
+   * Safe fallback when slow-mo hits maxWaitMs on a stalled network before prepareRunComplete settles.
+   */
+  function buildTimeoutFallback(timeMs, powersUsed, replay = null, runToken = null) {
+    if (!profile.name && !xAuth.username) {
+      const hasBoard = cachedBoard.top10.length > 0;
+      const projectedRank = hasBoard ? estimateProjectedRank(timeMs) : null;
+      return {
+        mode: 'first_time',
+        timeMs,
+        finalTimeMs: timeMs,
+        powersUsed,
+        replay,
+        runToken,
+        projectedRank,
+        projectedTop10: false,
+      };
+    }
+    return {
+      mode: 'done',
+      res: {
+        isTop10: false,
+        runRank: null,
+        isNewBest: false,
+        error: 'Still verifying run…',
+        top10: cachedBoard.top10,
+      },
+      finalTimeMs: timeMs,
+      powersUsed,
+      projectedTop10: false,
+      projectedRank: null,
+    };
+  }
+
+  /**
+   * Phase 2 (called as the slow-mo finale ends):
+   * Opens the modal directly into the finished/ready state with zero loading flash.
+   */
+  function presentPreparedRunComplete(prepared) {
+    if (!prepared) return { projectedTop10: false, projectedRank: 1 };
+    const { projectedTop10, projectedRank } = prepared;
 
     if (projectedTop10 && typeof onTop10Celebrate === 'function') {
       onTop10Celebrate(projectedRank);
@@ -465,11 +592,13 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
     overlay.classList.add('is-open');
     overlay.setAttribute('aria-hidden', 'false');
 
-    // First time completing a wipe (and not signed in with X): let them verify with X OR enter a plain name!
-    if (!profile.name && !xAuth.username) {
-      const badgeHtml = projectedTop10
+    if (prepared.mode === 'first_time') {
+      const { timeMs, powersUsed, replay, runToken } = prepared;
+      const badgeHtml = projectedTop10 && projectedRank != null
         ? `<div class="pb-top10-banner">${projectedRank === 1 ? 'NEW #1 WORLD RECORD' : `TOP 10 · RANK #${projectedRank}`}</div>`
-        : `<div class="pb-rank-hero"><span class="pb-rank-label">rank</span><span class="pb-rank-num">#${projectedRank}</span></div>`;
+        : (projectedRank != null
+          ? `<div class="pb-rank-hero"><span class="pb-rank-label">rank</span><span class="pb-rank-num">#${projectedRank}</span></div>`
+          : `<div class="pb-rank-hero"><span class="pb-rank-label">island cleared</span></div>`);
 
       const xSignInBlock = xAuth.enabled ? `
         <button class="pb-btn pb-btn-x" type="button" id="pb-first-x-btn">${X_LOGO_SVG}<span>Verify with X</span></button>
@@ -543,55 +672,29 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
       return { projectedTop10, projectedRank };
     }
 
-    // Returning player or X-verified user: auto-submit immediately!
-    const activeDisplayName = xAuth.username ? `@${xAuth.username}` : profile.name;
-    const loadingHeader = projectedTop10
-      ? `<div class="pb-top10-banner">${projectedRank === 1 ? 'NEW #1 WORLD RECORD' : `TOP 10 · RANK #${projectedRank}`}</div>`
-      : `<div class="pb-rank-hero"><span class="pb-rank-label">rank</span><span class="pb-rank-num">#${projectedRank}</span></div>`;
-
-    card.innerHTML = `
-      ${BLOOD_BRAND_BAR}
-      ${loadingHeader}
-      <div class="pb-hero-time">${formatRunTime(timeMs)}</div>
-      <div class="pb-hero-meta"><span>verifying run for ${escapeHtml(activeDisplayName)}…</span></div>
-    `;
-
-    try {
-      const res = await submitScore(activeDisplayName, timeMs, powersUsed, replay, runToken);
-      if (res.ok) {
-        if (res.isTop10 && !projectedTop10 && typeof onTop10Celebrate === 'function') {
-          onTop10Celebrate(res.runRank);
-        }
-        renderCompletedCard(res, res.timeMs || timeMs, powersUsed);
-      } else {
-        renderCompletedCard({
-          isTop10: projectedTop10,
-          runRank: projectedRank,
-          isNewBest: false,
-          error: res.error,
-          top10: cachedBoard.top10,
-        }, timeMs, powersUsed);
-      }
-    } catch {
-      renderCompletedCard({
-        isTop10: projectedTop10,
-        runRank: projectedRank,
-        isNewBest: false,
-        top10: cachedBoard.top10,
-      }, timeMs, powersUsed);
-    }
-
+    renderCompletedCard(prepared.res, prepared.finalTimeMs, prepared.powersUsed);
     return { projectedTop10, projectedRank };
+  }
+
+  /**
+   * Direct open fallback (used for OAuth callback resume or slow-network fallback).
+   */
+  async function handleRunComplete(timeMs, powersUsed, replay = null, runToken = null) {
+    const prepared = await prepareRunComplete(timeMs, powersUsed, replay, runToken);
+    return presentPreparedRunComplete(prepared);
   }
 
   function renderCompletedCard(res, timeMs, powersUsed) {
     const isTop10 = Boolean(res.isTop10);
-    const rank = Math.max(1, Math.trunc(Number(res.runRank || res.rank || 1)));
+    const rawRank = res.runRank ?? res.rank;
+    const rank = rawRank != null && Number.isFinite(Number(rawRank)) ? Math.max(1, Math.trunc(Number(rawRank))) : null;
     overlay.classList.toggle('is-top10', isTop10);
 
-    const banner = isTop10
+    const banner = isTop10 && rank != null
       ? `<div class="pb-top10-banner">${rank === 1 ? '#1 WORLD RECORD' : `TOP 10 · RANK #${rank}`}</div>`
-      : `<div class="pb-rank-hero"><span class="pb-rank-label">rank</span><span class="pb-rank-num">#${rank}</span></div>`;
+      : (rank != null
+        ? `<div class="pb-rank-hero"><span class="pb-rank-label">rank</span><span class="pb-rank-num">#${rank}</span></div>`
+        : `<div class="pb-rank-hero"><span class="pb-rank-label">island cleared</span></div>`);
 
     const bestMs = Number.isFinite(res.bestMs) ? res.bestMs : profile.bestMs;
     const pbTag = res.isNewBest
@@ -694,6 +797,9 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
   return {
     openLeaderboard,
     close,
+    prepareRunComplete,
+    presentPreparedRunComplete,
+    buildTimeoutFallback,
     handleRunComplete,
     getProfile: () => ({ ...profile }),
     isOpen: () => openMode !== null,

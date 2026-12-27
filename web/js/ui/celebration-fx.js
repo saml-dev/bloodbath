@@ -16,7 +16,10 @@ export function createCelebrationFx(canvas) {
   const sparks = [];
   const rings = [];
   let flashAlpha = 0;
+  let flashColor = '255, 250, 210';
   let goldAura = 0;
+  let crimsonVignette = 0;
+  let crimsonHolding = false;
   let active = false;
   let waveTimers = [];
 
@@ -94,12 +97,56 @@ export function createCelebrationFx(canvas) {
     });
   }
 
+  function launchSlowMoKill(screenX, screenY) {
+    if (!canvas || !ctx) return;
+    clearTimers();
+    const w = canvas.width;
+    const h = canvas.height;
+    const cx = Number.isFinite(screenX) ? Math.max(w * 0.12, Math.min(w * 0.88, screenX)) : w * 0.5;
+    const cy = Number.isFinite(screenY) ? Math.max(h * 0.14, Math.min(h * 0.86, screenY)) : h * 0.48;
+    active = true;
+    flashColor = '255, 72, 92';
+    flashAlpha = 0.72;
+    crimsonVignette = 1.0;
+    crimsonHolding = true;
+
+    const maxRad = Math.max(w, h) * 0.62;
+    rings.push({ x: cx, y: cy, r: 10, maxR: maxRad, color: '#e11d38', life: 0, maxLife: 0.95 });
+    rings.push({ x: cx, y: cy, r: 6, maxR: maxRad * 0.58, color: '#ffffff', life: 0, maxLife: 0.62 });
+
+    // Burst of crisp crimson & ember sparks radiating from the final kill point
+    const count = 42;
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
+      const spd = 110 + Math.random() * 290;
+      sparks.push({
+        x: cx,
+        y: cy,
+        px: cx,
+        py: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        color: i % 4 === 0 ? '#ffffff' : (i % 2 === 0 ? '#ff3b57' : '#e11d38'),
+        size: 2.0 + Math.random() * 2.8,
+        life: 0,
+        maxLife: 0.75 + Math.random() * 0.55,
+        twinkle: Math.random() * 6.28,
+      });
+    }
+  }
+
+  function releaseSlowMo() {
+    crimsonHolding = false;
+  }
+
   function launchTop10() {
     if (!canvas || !ctx) return;
     clearTimers();
     const w = canvas.width;
     const h = canvas.height;
     active = true;
+    crimsonHolding = false;
+    flashColor = '255, 250, 210';
     flashAlpha = 0.65;
     goldAura = 1.0;
 
@@ -143,6 +190,8 @@ export function createCelebrationFx(canvas) {
     const w = canvas.width;
     const h = canvas.height;
     active = true;
+    crimsonHolding = false;
+    flashColor = '255, 250, 210';
     flashAlpha = 0.28;
     goldAura = 0.35;
     const ss = Math.max(0.8, Math.min(1.35, h / 800));
@@ -159,6 +208,8 @@ export function createCelebrationFx(canvas) {
     rings.length = 0;
     flashAlpha = 0;
     goldAura = 0;
+    crimsonVignette = 0;
+    crimsonHolding = false;
     active = false;
     if (ctx && canvas) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -167,7 +218,7 @@ export function createCelebrationFx(canvas) {
 
   function updateAndRender(dt) {
     if (!ctx || !canvas) return;
-    if (!active && confetti.length === 0 && rockets.length === 0 && sparks.length === 0 && rings.length === 0 && flashAlpha <= 0.002 && goldAura <= 0.002) {
+    if (!active && confetti.length === 0 && rockets.length === 0 && sparks.length === 0 && rings.length === 0 && flashAlpha <= 0.002 && goldAura <= 0.002 && crimsonVignette <= 0.002) {
       return;
     }
 
@@ -175,7 +226,18 @@ export function createCelebrationFx(canvas) {
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // 1. Radiant golden vignette aura & initial impact flash
+    // 1. Slow-mo crimson vignette, golden aura & impact flash
+    if (crimsonVignette > 0.004) {
+      if (!crimsonHolding) {
+        crimsonVignette = Math.max(0, crimsonVignette - dt * 1.9);
+      }
+      const grad = ctx.createRadialGradient(w * 0.5, h * 0.48, Math.min(w, h) * 0.20, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
+      grad.addColorStop(0, 'rgba(10, 4, 6, 0)');
+      grad.addColorStop(0.68, `rgba(110, 10, 24, ${(crimsonVignette * 0.24).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(12, 3, 6, ${(crimsonVignette * 0.68).toFixed(3)})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+    }
     if (goldAura > 0.004) {
       goldAura = Math.max(0, goldAura - dt * 0.22);
       const grad = ctx.createRadialGradient(w * 0.5, h * 0.5, Math.min(w, h) * 0.22, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
@@ -185,8 +247,8 @@ export function createCelebrationFx(canvas) {
       ctx.fillRect(0, 0, w, h);
     }
     if (flashAlpha > 0.004) {
-      flashAlpha = Math.max(0, flashAlpha - dt * 1.6);
-      ctx.fillStyle = `rgba(255, 250, 210, ${(flashAlpha * 0.42).toFixed(3)})`;
+      flashAlpha = Math.max(0, flashAlpha - dt * 1.85);
+      ctx.fillStyle = `rgba(${flashColor}, ${(flashAlpha * 0.42).toFixed(3)})`;
       ctx.fillRect(0, 0, w, h);
     }
 
@@ -302,11 +364,11 @@ export function createCelebrationFx(canvas) {
       ctx.restore();
     }
 
-    if (confetti.length === 0 && rockets.length === 0 && sparks.length === 0 && rings.length === 0 && flashAlpha <= 0.004 && goldAura <= 0.004 && waveTimers.length === 0) {
+    if (confetti.length === 0 && rockets.length === 0 && sparks.length === 0 && rings.length === 0 && flashAlpha <= 0.004 && goldAura <= 0.004 && crimsonVignette <= 0.004 && waveTimers.length === 0) {
       active = false;
       ctx.clearRect(0, 0, w, h);
     }
   }
 
-  return { launchTop10, launchClear, stop, updateAndRender };
+  return { launchSlowMoKill, releaseSlowMo, launchTop10, launchClear, stop, updateAndRender };
 }

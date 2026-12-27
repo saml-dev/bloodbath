@@ -2282,3 +2282,72 @@ canvas {
   25% { transform: translateX(-6px); }
   75% { transform: translateX(6px); }
 }
+
+/* --------------------------------------------------------------------------
+   Slow-Mo Final-Kill Transition Overlay
+   -------------------------------------------------------------------------- */
+#power-dock-host {
+  transition: transform 280ms var(--ease-out), opacity 220ms ease;
+}
+body.is-finishing #power-dock-host {
+  transform: translate(-50%, 36px);
+  opacity: 0;
+  pointer-events: none;
+}
+body.is-finishing #power-dock-host .pd3d-dock {
+  pointer-events: none;
+}
+
+.pb-finish-banner {
+  position: fixed;
+  inset: 0;
+  z-index: 34;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(1.16);
+  transition: opacity 220ms var(--ease-out), transform 360ms var(--ease-out);
+  will-change: opacity, transform;
+}
+.pb-finish-banner.is-active {
+  opacity: 1;
+  transform: scale(1);
+}
+.pb-finish-banner.is-exiting {
+  opacity: 0;
+  transform: scale(0.94) translateY(-10px);
+  transition: opacity 180ms ease-in, transform 200ms ease-in;
+}
+.pb-finish-stamp {
+  font-family: 'Anton', Impact, 'Arial Black', sans-serif;
+  font-size: clamp(2.6rem, 9.5vw, 5.2rem);
+  line-height: 0.96;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #ffffff;
+  text-shadow:
+    0 3px 0 #8a0f22,
+    0 12px 38px rgba(0, 0, 0, 0.78),
+    0 0 36px rgba(225, 29, 56, 0.75);
+}
+.pb-finish-time {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 16px;
+  border-radius: 6px;
+  background: rgba(9, 9, 11, 0.88);
+  border: 1px solid rgba(225, 29, 56, 0.78);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6), 0 0 24px rgba(225, 29, 56, 0.34);
+  font-family: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: clamp(1.1rem, 3.4vw, 1.55rem);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #ff4d65;
+  font-variant-numeric: tabular-nums;
+}
