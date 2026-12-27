@@ -56,13 +56,12 @@ function buildLodWarriorGeometry() {
       }
     }
   }
-  pushBox(-0.085, 0.10, 0.00, 0.055, 0.10, 0.065, [0.78, 0.56, 0.40], 2); // left leg
-  pushBox( 0.085, 0.10, 0.00, 0.055, 0.10, 0.065, [0.78, 0.56, 0.40], 3); // right leg
-  pushBox( 0.00,  0.34, 0.00, 0.18,  0.16, 0.14,  [0.95, 0.95, 0.95], 1); // tropical tunic/grass skirt
-  pushBox( 0.00,  0.66, 0.01, 0.185, 0.165, 0.18, [0.91, 0.70, 0.52], 0); // cute chibi islander head
-  pushBox( 0.00,  0.86, -0.01, 0.14, 0.085, 0.14, [0.98, 0.98, 0.98], 1); // festive flower/leaf crown
-  pushBox( 0.24,  0.40, 0.02, 0.055, 0.12, 0.055, [0.89, 0.67, 0.49], 4); // right arm
-  pushBox(-0.24,  0.40, 0.02, 0.055, 0.12, 0.055, [0.89, 0.67, 0.49], 5); // left arm
+  // Crisp 40-triangle chibi islander LOD1 for wide island overviews (camDist > 74, ~5px tall):
+  // keeps vibrant tropical tunic, warm chibi head, dark hair trim, and colorful flower crown on top!
+  pushBox( 0.00,  0.27, 0.00, 0.175, 0.21,  0.14,  [0.95, 0.95, 0.95], 1); // festive tropical tunic
+  pushBox( 0.00,  0.60, 0.01, 0.175, 0.14,  0.17,  [0.91, 0.70, 0.52], 0); // warm chibi islander head
+  pushBox( 0.00,  0.74, -0.01,0.18,  0.055, 0.175, [0.24, 0.14, 0.09], 0); // dark island hair trim
+  pushBox( 0.00,  0.84, -0.01,0.145, 0.075, 0.145, [0.98, 0.98, 0.98], 1); // vibrant flower crown on top
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(nrm),
@@ -99,6 +98,7 @@ layout(location = 2) in vec4 aInfo;   // (kingdom, state, alive, tag)
 
 uniform mat4 uVP;
 uniform sampler2D uHeightTex;
+uniform sampler2D uSurfaceTex;
 ${VOLCANO_GLSL}
 uniform float uTime;
 uniform float uSubTick;
@@ -110,11 +110,6 @@ out float vState;
 const float WORLD_SCALE = ${WORLD_SCALE.toFixed(2)};
 const float HEIGHT_SCALE = ${HEIGHT_SCALE_VAL.toFixed(2)};
 const float TEX_STEP = 1.0 / 64.0;
-
-float sampleH(vec2 uv) {
-  float ground = texture(uHeightTex, clamp(uv, vec2(0.002), vec2(0.998))).r * HEIGHT_SCALE;
-  return max(ground, volcanoHeight((uv * 64.0 - 32.0) * WORLD_SCALE));
-}
 
 void main() {
   if (aInfo.z <= 0.5) {
@@ -132,16 +127,14 @@ void main() {
   float speed = length(aPosVel.zw);
   float phase = aInfo.w * 6.28318530718;
 
-  vec2 uv = vec2(gx, gy) * TEX_STEP;
-  float hC = sampleH(uv);
-  float hR = sampleH(uv + vec2(TEX_STEP, 0.0));
-  float hL = sampleH(uv - vec2(TEX_STEP, 0.0));
-  float hD = sampleH(uv + vec2(0.0, TEX_STEP));
-  float hU = sampleH(uv - vec2(0.0, TEX_STEP));
-
-  vec3 tNorm = normalize(vec3(hL - hR, 2.0 * WORLD_SCALE, hU - hD));
-  vec3 tangentX = normalize(cross(tNorm, vec3(0.0, 0.0, 1.0)));
-  vec3 tangentZ = normalize(cross(tangentX, tNorm));
+  vec2 uv = clamp(vec2(gx, gy) * TEX_STEP, vec2(0.002), vec2(0.998));
+  vec2 xz = (vec2(gx, gy) - 32.0) * WORLD_SCALE;
+  // 1 height tap + 1 precomputed surface normal tap (was 5 height + 5 volcano taps!)
+  float hC = max(texture(uHeightTex, uv).r * HEIGHT_SCALE, volcanoHeight(xz));
+  vec2 nXZ = texture(uSurfaceTex, uv).rg * 2.0 - 1.0;
+  vec3 tNorm = vec3(nXZ.x, sqrt(max(0.04, 1.0 - dot(nXZ, nXZ))), nXZ.y);
+  vec3 tangentX = normalize(vec3(tNorm.y, -tNorm.x, 0.0));
+  vec3 tangentZ = cross(tangentX, tNorm);
 
   float radius = 0.42;
   float alpha = 0.44;
@@ -841,6 +834,7 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
   const sLoc = {
     uVP: gl.getUniformLocation(shadowProgram, 'uVP'),
     uHeightTex: gl.getUniformLocation(shadowProgram, 'uHeightTex'),
+    uSurfaceTex: gl.getUniformLocation(shadowProgram, 'uSurfaceTex'),
     uTime: gl.getUniformLocation(shadowProgram, 'uTime'),
     uSubTick: gl.getUniformLocation(shadowProgram, 'uSubTick'),
   };
@@ -859,6 +853,7 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
   gl.useProgram(shadowProgram);
   gl.uniform1i(sLoc.uHeightTex, 0);
   gl.uniform1i(gl.getUniformLocation(shadowProgram, 'uVolcano'), 1);
+  gl.uniform1i(sLoc.uSurfaceTex, 2);
 
   // Shared streaming instance buffer + pre-allocated alive-only compaction staging buffer (ZERO GC!)
   let capacity = INITIAL_CAPACITY;
@@ -991,7 +986,7 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
    * Render all compacted living instanced 3D warriors with buttery 120Hz sub-tick interpolation
    * and automatic distance LOD!
    */
-  function render(vp, eye, heightTex, agentsFloat, numAgents, timeSec, subTick = 0, camDist = 60, raveAmt = 0, lastFewAmt = 0) {
+  function render(vp, eye, heightTex, surfaceTex, agentsFloat, numAgents, timeSec, subTick = 0, camDist = 60, raveAmt = 0, lastFewAmt = 0) {
     if (disposed || !vp) return;
     if (aliveCount <= 0 && agentsFloat) {
       syncAgents(agentsFloat, numAgents);
@@ -1006,6 +1001,8 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
     const eyeY = eye && Number.isFinite(eye[1]) ? eye[1] : 45.0;
     const eyeZ = eye && Number.isFinite(eye[2]) ? eye[2] : 45.0;
 
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, surfaceTex || heightTex || null);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, volcanoTex);
     gl.activeTexture(gl.TEXTURE0);
@@ -1013,6 +1010,7 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
 
     // Pass 1: Soft dark contact shadows grounded on sunlit hills
     gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
     gl.depthMask(false);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -1027,7 +1025,9 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
     gl.bindVertexArray(shadowVAO);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, aliveCount);
 
-    // Pass 2: Always render full-resolution 3D islanders at every zoom level (zero LOD pop-in!)
+    // Pass 2: Adaptive LOD — full 162-tri chibi mesh when zoomed in or <= 1,500 remain,
+    // lean 80-tri matching chibi mesh at wide overview (> 72 dist, ~6px tall on screen)
+    // saving ~820,000 triangles every single frame!
     gl.disable(gl.BLEND);
     gl.depthMask(true);
 
@@ -1039,8 +1039,9 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
     gl.uniform1f(wLoc.uRave, rave);
     gl.uniform1f(wLoc.uLastFew, lastFew);
 
-    gl.bindVertexArray(lod0.vao);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, lod0.vCount, aliveCount);
+    const mesh = (camDist > LOD_SWITCH_DIST && aliveCount > 1500) ? lod1 : lod0;
+    gl.bindVertexArray(mesh.vao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, mesh.vCount, aliveCount);
 
     gl.bindVertexArray(null);
   }

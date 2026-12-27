@@ -675,8 +675,10 @@ void main() {
 
   // Expanding 3D scorched shockwave ring: bright leading gold-white crest + dark soot wake
   float streak = 0.78 + 0.22 * sin(vAngle * 16.0 - uAge * 10.0) * cos(vAngle * 9.0 + uAge * 6.0);
-  float crest = exp(-pow((vRadialT - 0.62) * 4.2, 2.0));
-  float leadWhite = exp(-pow((vRadialT - 0.80) * 6.5, 2.0));
+  float cDist = (vRadialT - 0.62) * 4.2;
+  float lDist = (vRadialT - 0.80) * 6.5;
+  float crest = exp(-(cDist * cDist));
+  float leadWhite = exp(-(lDist * lDist));
   float wakeFade = smoothstep(0.0, 0.32, vRadialT) * (1.0 - smoothstep(0.88, 1.0, vRadialT));
 
   vec3 sootCol = vec3(0.18, 0.12, 0.11);
@@ -698,6 +700,7 @@ layout(location = 0) in vec2 aQuad;
 layout(location = 1) in vec4 iPosSize;     // xyz = world pos, w = size
 layout(location = 2) in vec4 iColorAlpha;  // rgb = color, a = alpha
 layout(location = 3) in vec4 iParams;      // x = rot, y = kind, z = lifeNorm, w = seed
+layout(location = 4) in vec4 iVelStretch;  // xyz = world dir/vel, w = velocity stretch (0 = billboard)
 
 uniform mat4 uVP;
 uniform vec3 uCamRight;
@@ -712,21 +715,36 @@ out float vSeed;
 void main() {
   float rot = iParams.x;
   float kind = iParams.y;
-  float c = cos(rot), s = sin(rot);
+  float stretch = iVelStretch.w;
 
-  vec2 local = aQuad;
-  if (kind > 1.5 && kind < 2.5) {
-    // Elongated spark / ember streak
-    local.x *= 1.85;
-    local.y *= 0.28;
+  vec3 offset;
+  if (stretch > 0.01) {
+    // Velocity-aligned elongated fire/spark streak (zero dotted beading on fast meteors)
+    float vx = dot(iVelStretch.xyz, uCamRight);
+    float vy = dot(iVelStretch.xyz, uCamUp);
+    float vLen2 = vx * vx + vy * vy;
+    vec2 dir2 = vLen2 > 0.0001 ? vec2(vx, vy) * inversesqrt(vLen2) : vec2(cos(rot), sin(rot));
+    vec2 perp2 = vec2(-dir2.y, dir2.x);
+    float lenScale = iPosSize.w * stretch;
+    float widScale = iPosSize.w * (kind > 1.5 ? 0.34 : 0.72);
+    offset = uCamRight * (dir2.x * aQuad.x * lenScale + perp2.x * aQuad.y * widScale)
+           + uCamUp    * (dir2.y * aQuad.x * lenScale + perp2.y * aQuad.y * widScale);
+  } else {
+    float c = cos(rot), s = sin(rot);
+    vec2 local = aQuad;
+    if (kind > 1.5 && kind < 2.5) {
+      // Elongated spark / ember streak
+      local.x *= 1.85;
+      local.y *= 0.28;
+    }
+    vec2 rotated = vec2(
+      local.x * c - local.y * s,
+      local.x * s + local.y * c
+    ) * iPosSize.w;
+    offset = uCamRight * rotated.x + uCamUp * rotated.y;
   }
 
-  vec2 rotated = vec2(
-    local.x * c - local.y * s,
-    local.x * s + local.y * c
-  ) * iPosSize.w;
-
-  vec3 worldPos = iPosSize.xyz + uCamRight * rotated.x + uCamUp * rotated.y;
+  vec3 worldPos = iPosSize.xyz + offset;
 
   vUV = aQuad * 2.0; // -1..1
   vColorAlpha = iColorAlpha;
@@ -758,7 +776,8 @@ void main() {
   if (vKind > 2.5) {
     // Blinding halo / core flash billboard
     float glow = exp(-d * d * 4.4);
-    float ring = exp(-pow((d - 0.35) * 4.5, 2.0)) * 0.25;
+    float rDist = (d - 0.35) * 4.5;
+    float ring = exp(-(rDist * rDist)) * 0.25;
     float a = clamp(glow + ring, 0.0, 1.0) * vColorAlpha.a;
     if (a < 0.01) discard;
     fragColor = vec4(vColorAlpha.rgb * (0.9 + glow * 0.65), a);
@@ -944,7 +963,7 @@ export function createMeteorVfx(gl, meteorGeom) {
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
   gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
 
-  const BILL_STRIDE = 12; // 3 * vec4
+  const BILL_STRIDE = 16; // 4 * vec4
   const makeBillPool = (capacity) => {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
@@ -957,7 +976,7 @@ export function createMeteorVfx(gl, meteorGeom) {
     gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
     gl.bufferData(gl.ARRAY_BUFFER, instData.byteLength, gl.DYNAMIC_DRAW);
     const bytes = BILL_STRIDE * 4;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       gl.enableVertexAttribArray(1 + i);
       gl.vertexAttribPointer(1 + i, 4, gl.FLOAT, false, bytes, i * 16);
       gl.vertexAttribDivisor(1 + i, 1);
@@ -989,7 +1008,7 @@ export function createMeteorVfx(gl, meteorGeom) {
     pool.particles.push(p);
   }
 
-  function spawnSmoke(x, y, z, vx, vy, vz, sizeStart, sizeEnd, life, r, g, b, alpha, rot, spin) {
+  function spawnSmoke(x, y, z, vx, vy, vz, sizeStart, sizeEnd, life, r, g, b, alpha, rot, spin, ax = 0, ay = 0, az = 0, stretch = 0) {
     pushParticle(smokePool, {
       x, y, z, vx, vy, vz,
       sizeStart, sizeEnd,
@@ -998,10 +1017,11 @@ export function createMeteorVfx(gl, meteorGeom) {
       rot, spin,
       kind: 1.0,
       seed: rng(),
+      ax, ay, az, stretch,
     });
   }
 
-  function spawnFire(x, y, z, vx, vy, vz, sizeStart, sizeEnd, life, r, g, b, alpha, rot, spin, kind = 0.0) {
+  function spawnFire(x, y, z, vx, vy, vz, sizeStart, sizeEnd, life, r, g, b, alpha, rot, spin, kind = 0.0, ax = 0, ay = 0, az = 0, stretch = 0) {
     pushParticle(firePool, {
       x, y, z, vx, vy, vz,
       sizeStart, sizeEnd,
@@ -1010,6 +1030,7 @@ export function createMeteorVfx(gl, meteorGeom) {
       rot, spin,
       kind,
       seed: rng(),
+      ax, ay, az, stretch,
     });
   }
 
@@ -1264,6 +1285,11 @@ export function createMeteorVfx(gl, meteorGeom) {
       data[o + 9] = p.kind;
       data[o + 10] = u;
       data[o + 11] = p.seed;
+
+      data[o + 12] = p.ax;
+      data[o + 13] = p.ay;
+      data[o + 14] = p.az;
+      data[o + 15] = p.stretch;
     }
   }
 
@@ -1319,74 +1345,80 @@ export function createMeteorVfx(gl, meteorGeom) {
         shakeAmount = Math.max(shakeAmount, (rawU - 0.55) * 0.45);
       }
 
-      // Frame-rate-independent trail emission interpolated along this frame's streak segment
+      // Distance- + time-coupled trail emission with velocity-aligned fire streaks (no dotted beading)
       m.trailAcc += dt;
-      const emitStep = 0.006;
-      const steps = Math.min(18, Math.floor(m.trailAcc / emitStep));
+      const dx = m.px - prevPx;
+      const dy = m.py - prevPy;
+      const dz = m.pz - prevPz;
+      const segLen = Math.hypot(dx, dy, dz);
+      const emitStep = 0.005;
+      const timeSteps = Math.floor(m.trailAcc / emitStep);
+      const distSteps = Math.ceil(segLen / 0.45);
+      const steps = Math.min(28, Math.max(timeSteps, distSteps));
       if (steps > 0) {
-        m.trailAcc -= steps * emitStep;
-        const dx = m.px - prevPx;
-        const dy = m.py - prevPy;
-        const dz = m.pz - prevPz;
+        m.trailAcc = Math.max(0, m.trailAcc - timeSteps * emitStep);
         for (let s = 0; s < steps; s++) {
           const f = (s + 0.5) / steps;
-          const bx = prevPx + dx * f - m.velDir[0] * 0.9;
-          const by = prevPy + dy * f - m.velDir[1] * 0.9;
-          const bz = prevPz + dz * f - m.velDir[2] * 0.9;
+          const bx = prevPx + dx * f - m.velDir[0] * 0.7;
+          const by = prevPy + dy * f - m.velDir[1] * 0.7;
+          const bz = prevPz + dz * f - m.velDir[2] * 0.7;
 
-          // Bright blazing fire core puff
+          // Bright blazing velocity-aligned fire streak core
           spawnFire(
-            bx + (rng() - 0.5) * 0.85,
-            by + (rng() - 0.5) * 0.85,
-            bz + (rng() - 0.5) * 0.85,
-            -m.velDir[0] * (1.2 + rng() * 2.2) + (rng() - 0.5) * 1.8,
-            -m.velDir[1] * (1.2 + rng() * 2.2) + (rng() - 0.5) * 1.8,
-            -m.velDir[2] * (1.2 + rng() * 2.2) + (rng() - 0.5) * 1.8,
-            1.7 + rng() * 1.0,
-            3.6 + rng() * 1.8,
-            0.28 + rng() * 0.24,
-            1.0, 0.52 + rng() * 0.34, 0.08 + rng() * 0.14,
+            bx + (rng() - 0.5) * 0.42,
+            by + (rng() - 0.5) * 0.42,
+            bz + (rng() - 0.5) * 0.42,
+            -m.velDir[0] * (1.2 + rng() * 2.2) + (rng() - 0.5) * 1.4,
+            -m.velDir[1] * (1.2 + rng() * 2.2) + (rng() - 0.5) * 1.4,
+            -m.velDir[2] * (1.2 + rng() * 2.2) + (rng() - 0.5) * 1.4,
+            1.6 + rng() * 0.9,
+            3.3 + rng() * 1.7,
+            0.28 + rng() * 0.22,
+            1.0, 0.54 + rng() * 0.34, 0.10 + rng() * 0.14,
             0.94,
-            rng() * Math.PI * 2, (rng() - 0.5) * 5.0,
-            0.0
+            rng() * Math.PI * 2, (rng() - 0.5) * 4.0,
+            0.0,
+            m.velDir[0], m.velDir[1], m.velDir[2], 2.15
           );
 
           // Dark billowing smoke puff slightly further back in wake
           if (s % 2 === 0 || rng() < 0.55) {
             const shade = 0.14 + rng() * 0.10;
             spawnSmoke(
-              bx - m.velDir[0] * 1.6 + (rng() - 0.5) * 1.3,
-              by - m.velDir[1] * 1.6 + (rng() - 0.5) * 1.3,
-              bz - m.velDir[2] * 1.6 + (rng() - 0.5) * 1.3,
-              (rng() - 0.5) * 2.2,
-              0.8 + rng() * 2.6,
-              (rng() - 0.5) * 2.2,
-              1.6 + rng() * 0.9,
-              4.6 + rng() * 2.6,
-              0.85 + rng() * 0.72,
+              bx - m.velDir[0] * 1.5 + (rng() - 0.5) * 1.0,
+              by - m.velDir[1] * 1.5 + (rng() - 0.5) * 1.0,
+              bz - m.velDir[2] * 1.5 + (rng() - 0.5) * 1.0,
+              (rng() - 0.5) * 2.0,
+              0.8 + rng() * 2.4,
+              (rng() - 0.5) * 2.0,
+              1.5 + rng() * 0.9,
+              4.4 + rng() * 2.4,
+              0.82 + rng() * 0.68,
               shade, shade * 0.93, shade * 0.92,
-              0.72 + rng() * 0.16,
+              0.70 + rng() * 0.16,
               rng() * Math.PI * 2, (rng() - 0.5) * 2.5
             );
           }
 
-          // Hot spark streaks peeling off the blazing rock
-          if (rng() < 0.45) {
+          // Velocity-aligned glowing spark streaks peeling off the blazing rock
+          if (rng() < 0.58) {
             const spAng = rng() * Math.PI * 2;
+            const svx = -m.velDir[0] * (5 + rng() * 8) + Math.cos(spAng) * 4.0;
+            const svy = -m.velDir[1] * (5 + rng() * 8) + (rng() - 0.3) * 3.5;
+            const svz = -m.velDir[2] * (5 + rng() * 8) + Math.sin(spAng) * 4.0;
             spawnFire(
-              bx + (rng() - 0.5) * 1.2,
-              by + (rng() - 0.5) * 1.2,
-              bz + (rng() - 0.5) * 1.2,
-              -m.velDir[0] * (5 + rng() * 8) + Math.cos(spAng) * 5.5,
-              -m.velDir[1] * (5 + rng() * 8) + (rng() - 0.3) * 4.5,
-              -m.velDir[2] * (5 + rng() * 8) + Math.sin(spAng) * 5.5,
-              0.65 + rng() * 0.55,
-              0.18,
-              0.24 + rng() * 0.25,
+              bx + (rng() - 0.5) * 0.95,
+              by + (rng() - 0.5) * 0.95,
+              bz + (rng() - 0.5) * 0.95,
+              svx, svy, svz,
+              0.72 + rng() * 0.55,
+              0.20,
+              0.24 + rng() * 0.24,
               1.0, 0.84 + rng() * 0.16, 0.38,
               1.0,
-              rng() * Math.PI * 2, (rng() - 0.5) * 4.0,
-              2.0
+              0.0, 0.0,
+              2.0,
+              svx, svy, svz, 3.1
             );
           }
         }
@@ -1529,10 +1561,6 @@ export function createMeteorVfx(gl, meteorGeom) {
     const t = Number.isFinite(timeSec) ? timeSec : internalTime;
     const right = readVec3(camRight, 1, 0, 0);
     const up = readVec3(camUp, 0, 1, 0);
-
-    const prevDepthTest = gl.isEnabled(gl.DEPTH_TEST);
-    const prevBlend = gl.isEnabled(gl.BLEND);
-    const prevCull = gl.isEnabled(gl.CULL_FACE);
 
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
@@ -1739,6 +1767,10 @@ export function createMeteorVfx(gl, meteorGeom) {
           data[o + 9] = 3.0;
           data[o + 10] = 0.0;
           data[o + 11] = i * 0.37;
+          data[o + 12] = 0.0;
+          data[o + 13] = 0.0;
+          data[o + 14] = 0.0;
+          data[o + 15] = 0.0;
           total++;
         }
       }
@@ -1751,19 +1783,87 @@ export function createMeteorVfx(gl, meteorGeom) {
       }
     }
 
-    // Restore clean WebGL2 state
+    // Leave clean WebGL2 state without synchronous GPU queries
     gl.bindVertexArray(null);
     gl.depthMask(true);
-    if (prevBlend) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    } else {
+    gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+  }
+
+  function warm(vp, camRight, camUp) {
+    if (!vp) return;
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    if (meteorProg) {
       gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.useProgram(meteorProg);
+      gl.uniformMatrix4fv(uMeteor.vp, false, vp);
+      gl.uniform3f(uMeteor.sunDir, SUN_DIR[0], SUN_DIR[1], SUN_DIR[2]);
+      gl.uniform1f(uMeteor.time, 0);
+      gl.uniform3f(uMeteor.pos, 0, 10, 0);
+      gl.uniform1f(uMeteor.scale, 0.1);
+      gl.uniform3f(uMeteor.rot, 0, 0, 0);
+      gl.uniform3f(uMeteor.velDir, 0, -1, 0);
+      gl.uniform1f(uMeteor.progress, 0.5);
+      gl.bindVertexArray(meteorVAO);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
-    if (prevDepthTest) gl.enable(gl.DEPTH_TEST);
-    else gl.disable(gl.DEPTH_TEST);
-    if (prevCull) gl.enable(gl.CULL_FACE);
-    else gl.disable(gl.CULL_FACE);
+    if (debrisProg) {
+      gl.useProgram(debrisProg);
+      gl.uniformMatrix4fv(uDebris.vp, false, vp);
+      gl.uniform3f(uDebris.sunDir, SUN_DIR[0], SUN_DIR[1], SUN_DIR[2]);
+      gl.bindVertexArray(debrisVAO);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 1);
+    }
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    if (ringProg) {
+      gl.useProgram(ringProg);
+      gl.uniformMatrix4fv(uRing.vp, false, vp);
+      gl.uniform1f(uRing.time, 0);
+      gl.uniform3f(uRing.center, 0, 10, 0);
+      gl.uniform1f(uRing.radius, 1);
+      gl.uniform1f(uRing.heightScale, 1);
+      gl.uniform1f(uRing.age, 0.2);
+      gl.uniform1f(uRing.alpha, 0.5);
+      gl.uniform1f(uRing.mode, 0);
+      gl.bindVertexArray(ringVAO);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    if (fireballProg) {
+      gl.useProgram(fireballProg);
+      gl.uniformMatrix4fv(uFireball.vp, false, vp);
+      gl.uniform1f(uFireball.time, 0);
+      gl.uniform3f(uFireball.center, 0, 10, 0);
+      gl.uniform1f(uFireball.radius, 1);
+      gl.uniform1f(uFireball.age, 0.2);
+      gl.uniform1f(uFireball.seed, 0.5);
+      gl.uniform1f(uFireball.alpha, 0.5);
+      gl.bindVertexArray(fireballVAO);
+      gl.uniform1f(uFireball.mode, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.uniform1f(uFireball.mode, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    if (billboardProg) {
+      gl.useProgram(billboardProg);
+      gl.uniformMatrix4fv(uBill.vp, false, vp);
+      gl.uniform3f(uBill.camRight, camRight[0], camRight[1], camRight[2]);
+      gl.uniform3f(uBill.camUp, camUp[0], camUp[1], camUp[2]);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.bindVertexArray(smokePool.vao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.bindVertexArray(firePool.vao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+    }
+    gl.bindVertexArray(null);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
   }
 
   function getShake() {
@@ -1775,6 +1875,7 @@ export function createMeteorVfx(gl, meteorGeom) {
     reset,
     update,
     render,
+    warm,
     getShake,
   };
 }

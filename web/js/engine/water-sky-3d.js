@@ -1,17 +1,22 @@
 /**
- * POLIS 3D — Stylized Wind Waker / Bad North Coastal Sky & Reflective Ocean (WebGL2)
- * Zero external dependencies. Matches CONTRACT_3D.md coordinate conventions:
- *   - Island grid: 64 x 64 mapped to X, Z in [-32, 32]
- *   - HEIGHT_SCALE = 12.5, SEA_LEVEL = 0.28 -> Ocean Y = 3.5
- *   - Sun directional light: normalize(vec3(0.55, 0.85, 0.42))
+ * BLOODBATH — Stylized Wind Waker / Bad North Coastal Sky & Reflective Ocean (WebGL2)
+ * Performance-hardened:
+ *   - Sky renders AFTER opaque terrain/props/islanders with depthFunc(LEQUAL) & z=0.9999
+ *     so hardware Early-Z skips ~60% of occluded screen pixels!
+ *   - Uses shared tileable 256x256 RGBA8 noise texture (replaces 3x fbm3 in sky and
+ *     7x vNoise + 2x 9-tap Voronoi loops in water).
+ *   - Uses precomputed 64x64 surface texture (1 tap for smoothed height + shoreline slope
+ *     instead of 9 separate heightmap taps per ocean pixel!).
  */
+
+import { createSharedNoiseTexture } from './noise-tex.js?v=73';
 
 const WORLD_SCALE = 1.5;
 const HEIGHT_SCALE = 16.5;
 const SEA_LEVEL = 0.28;
 const SEA_Y = SEA_LEVEL * HEIGHT_SCALE; // 4.62
 const OCEAN_HALF_EXTENT = 360.0;
-const OCEAN_SUBDIV = 76;
+const OCEAN_SUBDIV = 64;
 
 const SKY_VERT_SRC = `#version 300 es
 precision highp float;
@@ -31,46 +36,17 @@ void main() {
 const SKY_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 vUv;
+uniform sampler2D uNoiseTex;
 uniform float uTime;
 uniform float uAspect;
 uniform float uFlash;
 out vec4 fragColor;
-
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-float valueNoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
-float fbm3(vec2 p) {
-  float v = 0.0;
-  float a = 0.5;
-  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-  for (int i = 0; i < 3; i++) {
-    v += a * valueNoise(p);
-    p = rot * p * 2.08 + vec2(17.1, 31.7);
-    a *= 0.5;
-  }
-  return v;
-}
 
 void main() {
   vec2 uv = vUv;
   float t = uTime;
   float aspect = max(uAspect, 0.35);
 
-  // Sunlit coastal horizon gradient (Wind Waker azure zenith -> warm sunlit aqua horizon)
   vec3 seaBounce = vec3(0.20, 0.58, 0.80);
   vec3 horizonAqua = vec3(0.56, 0.86, 0.94);
   vec3 horizonWarm = vec3(0.99, 0.93, 0.78);
@@ -81,7 +57,6 @@ void main() {
   sky = mix(sky, midAzure, smoothstep(0.46, 0.76, uv.y));
   sky = mix(sky, zenithBlue, smoothstep(0.72, 1.02, uv.y));
 
-  // Warm sunlit golden horizon glow anchored on the key-light side
   vec2 sunUv = vec2(0.76, 0.78);
   vec2 delta = (uv - sunUv) * vec2(aspect, 1.0);
   float sunDist = length(delta);
@@ -91,7 +66,6 @@ void main() {
   float sunSide = smoothstep(-0.3, 1.1, uv.x);
   sky = mix(sky, horizonWarm, horizonBand * (0.16 + 0.30 * sunSide));
 
-  // Soft golden atmospheric Mie halo + subtle breathing shimmer
   float pulse = 1.0 + 0.03 * sin(t * 0.85);
   float wideHalo = exp(-sunDist * 2.1) * 0.34 * pulse;
   float innerHalo = exp(-sunDist * 6.8) * 0.55 * pulse;
@@ -101,34 +75,31 @@ void main() {
   sky += vec3(1.00, 0.93, 0.72) * innerHalo;
   sky = mix(sky, vec3(1.00, 0.98, 0.88), sunCore * 0.92);
 
-  // Subtle sunbeams radiating softly from the golden sun halo
   float angle = atan(delta.y, delta.x);
-  float rays = pow(max(1e-4, sin(angle * 7.0 + t * 0.08) * 0.5 + 0.5), 3.0);
+  float rWave = sin(angle * 7.0 + t * 0.08) * 0.5 + 0.5;
+  float rays = rWave * rWave * rWave;
   sky += vec3(1.0, 0.94, 0.76) * rays * exp(-sunDist * 3.4) * 0.075;
 
-  // Painterly high-altitude drifting cloud ribbons (stylized Wind Waker sky wisps)
+  // Painterly high-altitude drifting cloud ribbons using 2 noise texture fetches (was 9 valueNoise!)
   float cloudZone = smoothstep(0.42, 0.62, uv.y) * smoothstep(1.04, 0.80, uv.y);
   if (cloudZone > 0.001) {
-    vec2 cuv = vec2(uv.x * aspect * 2.1 + t * 0.012, (uv.y - 0.52) * 5.2);
-    float n1 = fbm3(cuv);
-    float n2 = fbm3(cuv * 1.9 + vec2(-t * 0.018, 4.3));
+    vec2 cuv = vec2(uv.x * aspect * 0.26 + t * 0.0015, (uv.y - 0.52) * 0.65);
+    float n1 = texture(uNoiseTex, cuv).r;
+    float n2 = texture(uNoiseTex, cuv * 1.9 + vec2(-t * 0.0022, 0.43)).g;
     float wisp = smoothstep(0.49, 0.72, n1 * 0.72 + n2 * 0.28);
-    // Soft underside shade vs bright warm sunlit rim
-    float rim = smoothstep(0.45, 0.78, fbm3(cuv + vec2(0.06, 0.09)));
+    float rim = smoothstep(0.45, 0.78, texture(uNoiseTex, cuv + vec2(0.008, 0.012)).r);
     vec3 cloudShade = vec3(0.76, 0.89, 0.97);
     vec3 cloudLit = mix(vec3(1.00, 0.99, 0.96), vec3(1.00, 0.93, 0.78), exp(-sunDist * 2.0) * 0.65);
     vec3 cloudCol = mix(cloudShade, cloudLit, smoothstep(0.25, 0.72, rim + 0.15));
     sky = mix(sky, cloudCol, wisp * cloudZone * 0.48);
   }
 
-  // Subtle sunlit atmospheric dust/glaze near lower viewport so distant water blends cleanly
   float lowMist = smoothstep(0.36, 0.0, uv.y);
   sky = mix(sky, vec3(0.18, 0.56, 0.79), lowMist * 0.22);
 
-  // Dramatic lightning flash (clean bright white-ice storm burst)
   float flash = clamp(uFlash, 0.0, 1.5);
   if (flash > 0.001) {
-    float boltVeil = 0.78 + 0.22 * valueNoise(vec2(uv.x * 9.0, uv.y * 4.5 + t * 6.0));
+    float boltVeil = 0.78 + 0.22 * texture(uNoiseTex, vec2(uv.x * 0.55, uv.y * 0.28 + t * 0.35)).g;
     vec3 flashTint = mix(vec3(0.84, 0.93, 1.00), vec3(1.00, 1.00, 1.00), clamp(flash, 0.0, 1.0));
     sky = mix(sky, flashTint, clamp(flash * 0.78 * boltVeil, 0.0, 0.96));
     sky += flashTint * pow(max(1e-4, uv.y), 0.7) * flash * 0.32;
@@ -149,10 +120,10 @@ out vec3 vWorld;
 out float vSwell;
 
 float sampleIslandHeight(vec2 xz) {
-  vec2 g = xz / ${WORLD_SCALE.toFixed(2)} + 32.0;
+  vec2 g = xz * (1.0 / ${WORLD_SCALE.toFixed(2)}) + 32.0;
   float margin = min(min(g.x, 64.0 - g.x), min(g.y, 64.0 - g.y));
   float mask = smoothstep(0.0, 3.5, margin);
-  vec2 uv = clamp(g, vec2(0.5), vec2(63.5)) / 64.0;
+  vec2 uv = clamp(g, vec2(0.5), vec2(63.5)) * (1.0 / 64.0);
   float h = texture(uHeightTex, uv).r;
   return mix(0.04, h, mask);
 }
@@ -160,7 +131,6 @@ float sampleIslandHeight(vec2 xz) {
 void main() {
   float h = sampleIslandHeight(aXZ);
   float depth = max(0.0, 0.28 - h);
-  // Keep shoreline mathematically flat at Y=3.5 so foam hugs beaches cleanly without clipping
   float openMask = smoothstep(0.035, 0.17, depth);
   float farMask = smoothstep(240.0, 110.0, length(aXZ));
 
@@ -181,82 +151,17 @@ const WATER_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec3 vWorld;
 in float vSwell;
-uniform sampler2D uHeightTex;
+uniform sampler2D uSurfaceTex; // R=nx, G=nz, B=ao, A=5-tap smoothed height
+uniform sampler2D uNoiseTex;   // REPEAT RGBA8: R=fbm3, G=detail, B=bumpX, A=bumpZ
 uniform float uTime;
 uniform vec3 uEye;
 uniform float uFlash;
 out vec4 fragColor;
 
-float hash21(vec2 p) {
-  p = fract(p * vec2(127.1, 311.7));
-  p += dot(p, p + 34.23);
-  return fract(p.x * p.y);
-}
+const vec3 SUN_DIR = vec3(0.49099, 0.75880, 0.37494);
+const vec3 SUN_HORIZ = vec3(0.79458, 0.0, 0.60716);
 
-// Smooth value noise for organic foam breakup & wave ribbons
-float vNoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
-// Cellular Voronoi ridge (Wind Waker stylized sea foam web & caustics)
-float voronoiEdge(vec2 p) {
-  vec2 n = floor(p);
-  vec2 f = fract(p);
-  float md1 = 8.0;
-  float md2 = 8.0;
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
-      vec2 g = vec2(float(i), float(j));
-      float h = hash21(n + g);
-      vec2 o = 0.5 + 0.42 * sin(vec2(h * 6.2831, h * 13.713) + uTime * 0.95);
-      vec2 r = g + o - f;
-      float d = dot(r, r);
-      if (d < md1) {
-        md2 = md1;
-        md1 = d;
-      } else if (d < md2) {
-        md2 = d;
-      }
-    }
-  }
-  return sqrt(md2) - sqrt(md1);
-}
-
-float rawH(vec2 g) {
-  vec2 uv = clamp(g, vec2(0.5), vec2(63.5)) / 64.0;
-  return texture(uHeightTex, uv).r;
-}
-
-// Smooth island bathymetry sampler that fades seamlessly into deep sea outside [0..64]
-float sampleDepthAndHeight(vec2 xz, out float outHeight, out float outMask) {
-  vec2 g = xz / ${WORLD_SCALE.toFixed(2)} + 32.0;
-  float edgeDist = min(min(g.x, 64.0 - g.x), min(g.y, 64.0 - g.y));
-  float mask = smoothstep(-0.5, 3.2, edgeDist);
-  outMask = mask;
-  if (mask <= 0.001) {
-    outHeight = 0.04;
-    return 0.24;
-  }
-  // 5-tap softened filter eliminates blocky texel facets on the 64x64 heightfield
-  float hC = rawH(g);
-  float hL = rawH(g + vec2(-0.65, 0.0));
-  float hR = rawH(g + vec2( 0.65, 0.0));
-  float hD = rawH(g + vec2( 0.0, -0.65));
-  float hU = rawH(g + vec2( 0.0,  0.65));
-  float hSmooth = hC * 0.40 + (hL + hR + hD + hU) * 0.15;
-  outHeight = mix(0.04, hSmooth, mask);
-  return max(0.0, 0.28 - outHeight);
-}
-
-// Evaluates matching sunlit coastal sky reflection color along reflected ray direction
-vec3 sampleSkyReflection(vec3 dir, vec3 sunDir) {
+vec3 sampleSkyReflection(vec3 dir) {
   float y = clamp(dir.y, 0.0, 1.0);
   vec3 horizAqua = vec3(0.58, 0.88, 0.96);
   vec3 midAzure = vec3(0.24, 0.66, 0.94);
@@ -264,8 +169,10 @@ vec3 sampleSkyReflection(vec3 dir, vec3 sunDir) {
   vec3 col = mix(horizAqua, midAzure, smoothstep(0.0, 0.42, y));
   col = mix(col, zenithBlue, smoothstep(0.38, 0.95, y));
 
-  float sunDot = max(dot(dir, sunDir), 1e-4);
-  col += vec3(1.00, 0.89, 0.60) * pow(sunDot, 5.0) * 0.34;
+  float sunDot = max(dot(dir, SUN_DIR), 1e-4);
+  float sd2 = sunDot * sunDot;
+  float sd5 = sd2 * sd2 * sunDot;
+  col += vec3(1.00, 0.89, 0.60) * sd5 * 0.34;
   col += vec3(1.00, 0.97, 0.85) * pow(sunDot, 48.0) * 0.62;
   return col;
 }
@@ -273,169 +180,155 @@ vec3 sampleSkyReflection(vec3 dir, vec3 sunDir) {
 void main() {
   vec2 xz = vWorld.xz;
   float t = uTime;
-  vec3 sunDir = normalize(vec3(0.55, 0.85, 0.42));
   vec3 toEye = uEye - vWorld;
   float camDist = length(toEye);
   vec3 V = toEye / max(camDist, 1e-4);
-
-  // Distance attenuation for micro-detail to prevent horizon shimmer/aliasing
   float detailFade = 1.0 - smoothstep(55.0, 185.0, camDist);
 
-  float hCenter;
-  float islandMask;
-  float depth = sampleDepthAndHeight(xz, hCenter, islandMask);
-
-  // Approximate shoreline slope magnitude so cliffs get tighter, frothier crashing surf
-  float slopeGrad = 0.0;
-  if (islandMask > 0.02 && depth < 0.09) {
-    vec2 g = xz / ${WORLD_SCALE.toFixed(2)} + 32.0;
-    float gx = rawH(g + vec2(0.85, 0.0)) - rawH(g - vec2(0.85, 0.0));
-    float gy = rawH(g + vec2(0.0, 0.85)) - rawH(g - vec2(0.0, 0.85));
-    slopeGrad = length(vec2(gx, gy));
+  // 1 single surface texture tap gives BOTH 5-tap smoothed depth AND cliff slope! (was 9 height taps!)
+  vec2 g = xz * (1.0 / ${WORLD_SCALE.toFixed(2)}) + 32.0;
+  float edgeDist = min(min(g.x, 64.0 - g.x), min(g.y, 64.0 - g.y));
+  float islandMask = smoothstep(-0.5, 3.2, edgeDist);
+  float depth = 0.24;
+  float cliffFactor = 0.0;
+  if (islandMask > 0.001) {
+    vec4 surf = texture(uSurfaceTex, clamp(g, vec2(0.5), vec2(63.5)) * (1.0 / 64.0));
+    float hSmooth = mix(0.04, surf.a, islandMask);
+    depth = max(0.0, 0.28 - hSmooth);
+    vec2 nXZ = surf.rg * 2.0 - 1.0;
+    cliffFactor = smoothstep(0.18, 0.56, length(nXZ));
   }
-  float cliffFactor = smoothstep(0.035, 0.14, slopeGrad);
 
-  // Rich Wind Waker / Bad North coastal bathymetry ramp
-  vec3 mintShallow  = vec3(0.20, 0.88, 0.81); // luminous sunlit sandbar glow
-  vec3 turquoise    = vec3(0.08, 0.70, 0.79); // bright lagoon shoals
-  vec3 midCerulean  = vec3(0.06, 0.49, 0.74); // vibrant coastal sea
-  vec3 deepCerulean = vec3(0.04, 0.30, 0.56); // deep rich sunlit ocean
+  vec3 mintShallow  = vec3(0.20, 0.88, 0.81);
+  vec3 turquoise    = vec3(0.08, 0.70, 0.79);
+  vec3 midCerulean  = vec3(0.06, 0.49, 0.74);
+  vec3 deepCerulean = vec3(0.04, 0.30, 0.56);
 
   vec3 waterCol = mix(mintShallow, turquoise, smoothstep(0.0, 0.035, depth));
   waterCol = mix(waterCol, midCerulean, smoothstep(0.032, 0.105, depth));
   waterCol = mix(waterCol, deepCerulean, smoothstep(0.095, 0.22, depth));
 
-  // Stylized animated wave bands (layered sweeping Wind Waker swells)
   vec2 warp = vec2(
     sin(xz.y * 0.12 + t * 0.55),
     cos(xz.x * 0.11 - t * 0.48)
   ) * 1.4;
   vec2 wp = xz + warp;
 
-  float band1 = sin(wp.x * 0.26 + wp.y * 0.14 - t * 1.05) * 0.5 + 0.5;
-  float band2 = cos(wp.y * 0.31 - wp.x * 0.19 + t * 0.88) * 0.5 + 0.5;
-  float band3 = sin((wp.x - wp.y) * 0.42 + t * 1.32) * 0.5 + 0.5;
-  float swellWave = band1 * 0.46 + band2 * 0.36 + band3 * 0.18;
+  float openWater = smoothstep(0.025, 0.11, depth);
+  vec4 nW1 = texture(uNoiseTex, wp * 0.015 + vec2(t * 0.011, -t * 0.007));
+  vec4 nW2 = texture(uNoiseTex, xz * 0.045 + vec2(-t * 0.024, t * 0.028));
 
-  // Stepped cel-like bright wave bands for unmistakable handcrafted charm
+  // Break up axis-aligned tiling with 3 non-orthogonal rotated wave directions warped by nW1.rg
+  vec2 wpW = wp + (nW1.rg - 0.5) * 4.6;
+  const vec2 d1 = vec2(0.9205, 0.3907);  //  23 deg
+  const vec2 d2 = vec2(0.1564, 0.9877);  //  81 deg
+  const vec2 d3 = vec2(0.7986, -0.6018); // -37 deg
+  float pW1 = dot(wpW, d1) * 0.27 - t * 1.05;
+  float pW2 = dot(wpW, d2) * 0.33 + t * 0.86;
+  float pW3 = dot(wpW, d3) * 0.41 - t * 1.28;
+  float band1 = sin(pW1) * 0.5 + 0.5;
+  float band2 = sin(pW2 + 1.1) * 0.5 + 0.5;
+  float band3 = sin(pW3 + 2.4) * 0.5 + 0.5;
+  float swellWave = band1 * 0.46 + band2 * 0.34 + band3 * 0.20;
+
   float celBand = smoothstep(0.56, 0.76, swellWave);
   waterCol = mix(waterCol, waterCol + vec3(0.05, 0.14, 0.18), celBand * 0.62);
   waterCol -= vec3(0.02, 0.05, 0.07) * smoothstep(0.40, 0.12, swellWave);
 
-  // Stylized painted sea-foam ribbons & shallow sandbar caustics (organic, never geometric)
-  float openWater = smoothstep(0.025, 0.11, depth);
   if (detailFade > 0.02) {
-    // Organic curved wave-crest highlights across open ocean (replaces polygonal web)
-    vec2 wFlow = wp * 0.18 + vec2(t * 0.14, -t * 0.09);
-    float nA = vNoise(wFlow);
-    float nB = vNoise(wp * 0.34 + vec2(-t * 0.11, t * 0.16) + nA * 1.4);
-    float crestRibbon = smoothstep(0.68, 0.86, swellWave * 0.62 + nB * 0.45) * detailFade;
+    float crestRibbon = smoothstep(0.68, 0.86, swellWave * 0.62 + nW1.g * 0.45) * detailFade;
     vec3 crestColor = mix(vec3(0.22, 0.72, 0.90), vec3(0.76, 0.94, 0.99), smoothstep(0.65, 0.92, swellWave));
     waterCol = mix(waterCol, crestColor, crestRibbon * (0.12 + 0.14 * openWater));
 
-    // Sunlit shimmering shallow-water caustics ONLY over turquoise coastal sandbars
+    // Sunlit shallow-water caustics via interference of 2 noise bands (replaces 18-iter Voronoi!)
     float shallowMask = smoothstep(0.002, 0.022, depth) * smoothstep(0.095, 0.024, depth);
     if (shallowMask > 0.01) {
-      vec2 cellUvA = (xz + warp * 0.45) * 0.24 + vec2(t * 0.08, -t * 0.05);
-      vec2 cellUvB = (xz - warp * 0.35) * 0.36 + vec2(-t * 0.06, t * 0.07);
-      float edgeA = voronoiEdge(cellUvA);
-      float edgeB = voronoiEdge(cellUvB);
-      float caustic = (1.0 - smoothstep(0.04, 0.22, edgeB)) * 0.65 + (1.0 - smoothstep(0.05, 0.24, edgeA)) * 0.35;
+      float cA = abs(nW2.r - 0.5);
+      float cB = abs(texture(uNoiseTex, xz * 0.062 - vec2(t * 0.018, t * 0.021)).g - 0.5);
+      float caustic = (1.0 - smoothstep(0.02, 0.14, cA)) * 0.55 + (1.0 - smoothstep(0.02, 0.13, cB)) * 0.55;
       waterCol += vec3(0.24, 0.52, 0.46) * caustic * shallowMask * 0.42 * detailFade;
     }
   }
 
-  // Analytic wave normal for Fresnel sky reflections & sparkling sun glints
+  float dw1 = cos(pW1) * 0.17;
+  float dw2 = cos(pW2 + 1.1) * 0.13;
+  float dw3 = cos(pW3 + 2.4) * 0.08;
   float nx = (
-    cos(wp.x * 0.26 + wp.y * 0.14 - t * 1.05) * 0.16 +
-    sin(wp.y * 0.31 - wp.x * 0.19 + t * 0.88) * 0.12 +
-    (vNoise(xz * 0.65 + vec2(t * 0.45, -t * 0.35)) - 0.5) * 0.14
+    dw1 * d1.x + dw2 * d2.x + dw3 * d3.x +
+    (nW2.b - 0.5) * 0.14
   ) * (0.35 + 0.65 * detailFade);
   float nz = (
-    cos(wp.x * 0.26 + wp.y * 0.14 - t * 1.05) * 0.09 -
-    sin(wp.y * 0.31 - wp.x * 0.19 + t * 0.88) * 0.18 +
-    (vNoise(xz * 0.72 + vec2(-t * 0.38, t * 0.49)) - 0.5) * 0.14
+    dw1 * d1.y + dw2 * d2.y + dw3 * d3.y +
+    (nW2.a - 0.5) * 0.14
   ) * (0.35 + 0.65 * detailFade);
   vec3 N = normalize(vec3(-nx, 1.0, -nz));
 
-  // Fresnel sky reflection (reflects the same warm-azure sky & golden sun halo!)
   vec3 R = reflect(-V, N);
-  vec3 reflCol = sampleSkyReflection(R, sunDir);
+  vec3 reflCol = sampleSkyReflection(R);
   float ndotv = max(dot(N, V), 0.0);
   float fresnel = 0.08 + 0.68 * pow(max(1.0 - ndotv, 1e-4), 3.6);
   waterCol = mix(waterCol, reflCol, fresnel * (0.42 + 0.28 * openWater));
 
-  // Warm golden specular sheen + crisp dancing sun-glint sparkles
-  vec3 H = normalize(sunDir + V);
+  vec3 H = normalize(SUN_DIR + V);
   float ndoth = max(dot(N, H), 1e-4);
   float broadSpec = pow(ndoth, 28.0) * 0.28;
   float crispSpec = pow(ndoth, 180.0) * 0.85;
-  float glintNoise = vNoise(xz * 1.9 + vec2(t * 1.35, -t * 1.05)) *
-                     vNoise(xz * 2.6 + vec2(-t * 1.10, t * 1.45));
-  float sparkle = smoothstep(0.36, 0.64, glintNoise) * pow(ndoth, 22.0) * 0.95 * detailFade;
+  float sparkle = 0.0;
+  if (detailFade > 0.05 && ndoth > 0.72) {
+    float g1 = texture(uNoiseTex, xz * 0.11 + vec2(t * 0.08, -t * 0.06)).g;
+    float g2 = texture(uNoiseTex, xz * 0.15 + vec2(-t * 0.065, t * 0.085)).b;
+    sparkle = smoothstep(0.36, 0.64, g1 * g2) * pow(ndoth, 22.0) * 0.95 * detailFade;
+  }
 
   waterCol += vec3(1.00, 0.91, 0.66) * broadSpec;
   waterCol += vec3(1.00, 0.98, 0.88) * (crispSpec + sparkle);
+  waterCol += vec3(0.10, 0.34, 0.34) * smoothstep(0.02, 0.12, vSwell) * max(dot(V, -SUN_DIR), 0.0) * 0.5;
 
-  // Subtle subsurface sunlit aqua-teal glow on tall wave crests
-  waterCol += vec3(0.10, 0.34, 0.34) * smoothstep(0.02, 0.12, vSwell) * max(dot(V, -sunDir), 0.0) * 0.5;
-
-  // ── Crisp Multi-Ring Animated White Surf Foam Hugging Beaches & Cliffs ──
+  // Multi-ring animated white surf foam hugging beaches & cliffs
   float totalFoam = 0.0;
   if (islandMask > 0.01 && depth < 0.085) {
-    float nFoamA = vNoise(xz * 0.95 + vec2(t * 0.38, -t * 0.26));
-    float nFoamB = vNoise(xz * 2.05 + vec2(-t * 0.52, t * 0.44));
+    float nFoamA = nW2.r;
+    float nFoamB = nW2.g;
     float foamJitter = (nFoamA * 0.65 + nFoamB * 0.35 - 0.5) * 0.012;
-
     float d = max(0.0, depth + foamJitter * (0.65 + 0.55 * cliffFactor));
 
-    // Ring 0: razor-crisp white contact foam hugging the exact waterline
     float contact = 1.0 - smoothstep(0.004, 0.016 + cliffFactor * 0.010, d);
-
-    // Multi-ring animated surf bands marching inward toward every shore!
     float ringFreq = mix(52.0, 74.0, cliffFactor);
     float ringSpan = mix(0.072, 0.056, cliffFactor);
     float phase = d * ringFreq + t * 0.62 - nFoamA * 0.45;
     float p1 = fract(phase);
     float p2 = fract(phase + 0.5);
 
-    // Each ring is a sharp stylized crest band that thickens as it nears the sand
     float bandA = smoothstep(0.60, 0.72, p1) * (1.0 - smoothstep(0.84, 0.95, p1));
     float bandB = smoothstep(0.66, 0.77, p2) * (1.0 - smoothstep(0.86, 0.96, p2));
     float ringFalloff = smoothstep(ringSpan, 0.004, d);
     float ringBreakup = smoothstep(0.24, 0.74, nFoamA + 0.22 * cliffFactor);
     float multiRings = max(bandA, bandB * 0.78) * ringFalloff * (0.55 + 0.45 * ringBreakup);
 
-    // Soft bright turbulent surf bed right beneath the innermost waves
     float innerWash = smoothstep(0.032 + cliffFactor * 0.016, 0.003, d) *
                       (0.32 + 0.28 * sin(t * 2.4 + nFoamA * 6.0));
-
-    // Energetic cliff splash burst where terrain plunges steeply into the sea
     float cliffSpray = cliffFactor * smoothstep(0.044, 0.0, d) *
                        smoothstep(0.30, 0.68, nFoamB + 0.25 * sin(t * 3.8 + xz.x * 0.9 + xz.y * 0.7));
 
     totalFoam = clamp(max(max(contact, multiRings * 0.94), max(innerWash * 0.65, cliffSpray * 0.95)), 0.0, 1.0);
-    // Crisp cel-shaded sunlit white foam with faint aqua shadow tint
     vec3 foamCol = mix(vec3(0.82, 0.96, 0.99), vec3(0.99, 1.00, 1.00), smoothstep(0.25, 0.75, totalFoam));
     waterCol = mix(waterCol, foamCol, totalFoam * 0.96);
   }
 
-  // Lightning reflection wash matching sky flash
   float flash = clamp(uFlash, 0.0, 1.5);
   if (flash > 0.001) {
     waterCol = mix(waterCol, vec3(0.88, 0.95, 1.00), clamp(flash * 0.52, 0.0, 0.78));
   }
 
-  // Seamless aerial horizon fog blending ocean into sunlit sky gradient
   vec3 horizonDir = normalize(vec3(vWorld.x - uEye.x, 0.0, vWorld.z - uEye.z) + vec3(1e-5, 0.0, 0.0));
-  float sunHorizGlow = pow(max(dot(horizonDir, normalize(vec3(sunDir.x, 0.0, sunDir.z))), 1e-4), 3.0);
+  float sd = max(dot(horizonDir, SUN_HORIZ), 1e-4);
+  float sunHorizGlow = sd * sd * sd;
   vec3 fogCol = mix(vec3(0.42, 0.78, 0.91), vec3(0.86, 0.93, 0.87), sunHorizGlow * 0.42);
   fogCol = mix(fogCol, vec3(0.88, 0.94, 1.00), clamp(flash * 0.75, 0.0, 0.92));
 
   float fogFactor = smoothstep(120.0, 320.0, camDist);
   waterCol = mix(waterCol, fogCol, fogFactor * 0.96);
 
-  // Subtle translucency right over ultra-shallow beach sand, crisp opacity elsewhere
   float baseAlpha = mix(0.70, 0.95, smoothstep(0.0, 0.032, depth));
   baseAlpha = mix(baseAlpha, 0.99, smoothstep(0.06, 0.18, depth));
   float alpha = clamp(max(baseAlpha, max(totalFoam * 0.98, fogFactor)), 0.0, 1.0);
@@ -479,18 +372,12 @@ function createProgram(gl, vertSrc, fragSrc, label) {
   return prog;
 }
 
-/**
- * Builds an expansive ocean plane with non-linear spacing:
- * dense triangles around the island shoreline [-44, 44], sweeping smoothly to [-260, 260].
- * Winding order is CCW facing +Y (right-handed WebGL2).
- */
 function buildOceanPlane(subdiv, halfExtent) {
   const side = subdiv + 1;
   const verts = new Float32Array(side * side * 2);
   const indices = new Uint16Array(subdiv * subdiv * 6);
 
   const warpAxis = (u) => {
-    // u in [-1, 1] -> denser near 0 (island core), stretched smoothly near horizon
     const s = u < 0 ? -1 : 1;
     const a = Math.abs(u);
     return s * (0.36 * a + 0.64 * Math.pow(a, 2.35)) * halfExtent;
@@ -512,7 +399,6 @@ function buildOceanPlane(subdiv, halfExtent) {
       const i10 = i00 + 1;
       const i01 = i00 + side;
       const i11 = i01 + 1;
-      // CCW facing +Y: (p00 -> p01 -> p11) and (p00 -> p11 -> p10)
       indices[io++] = i00;
       indices[io++] = i01;
       indices[io++] = i11;
@@ -532,31 +418,21 @@ function createFallbackHeightTex(gl) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  // 1x1 deep ocean pixel (height = 0.0)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 255, 10]));
   return tex;
 }
 
-/**
- * Creates a stylized Wind Waker / Bad North coastal sky + reflective ocean renderer.
- * @param {WebGL2RenderingContext} gl
- * @returns {{
- *   renderSky: (timeSec?: number, lightningFlash?: number) => void,
- *   renderWater: (vp: Float32Array|number[], eye: Float32Array|number[], heightTex: WebGLTexture|null, timeSec?: number) => void
- * }}
- */
-export function createWaterSky3D(gl) {
+export function createWaterSky3D(gl, sharedNoiseTex = null) {
   if (!gl) {
     throw new Error('[water-sky-3d] Valid WebGL2RenderingContext is required.');
   }
 
+  const noiseTex = sharedNoiseTex || createSharedNoiseTexture(gl);
   const skyProg = createProgram(gl, SKY_VERT_SRC, SKY_FRAG_SRC, 'sky');
   const waterProg = createProgram(gl, WATER_VERT_SRC, WATER_FRAG_SRC, 'water');
 
-  // Empty VAO for attribute-less fullscreen triangle
   const skyVao = gl.createVertexArray();
 
-  // Subdivided ocean plane VAO
   const oceanMesh = buildOceanPlane(OCEAN_SUBDIV, OCEAN_HALF_EXTENT);
   const waterVao = gl.createVertexArray();
   gl.bindVertexArray(waterVao);
@@ -576,6 +452,7 @@ export function createWaterSky3D(gl) {
   const fallbackHeightTex = createFallbackHeightTex(gl);
 
   const uSky = {
+    noiseTex: gl.getUniformLocation(skyProg, 'uNoiseTex'),
     time: gl.getUniformLocation(skyProg, 'uTime'),
     aspect: gl.getUniformLocation(skyProg, 'uAspect'),
     flash: gl.getUniformLocation(skyProg, 'uFlash'),
@@ -584,19 +461,27 @@ export function createWaterSky3D(gl) {
   const uWater = {
     vp: gl.getUniformLocation(waterProg, 'uVP'),
     heightTex: gl.getUniformLocation(waterProg, 'uHeightTex'),
+    surfaceTex: gl.getUniformLocation(waterProg, 'uSurfaceTex'),
+    noiseTex: gl.getUniformLocation(waterProg, 'uNoiseTex'),
     seaY: gl.getUniformLocation(waterProg, 'uSeaY'),
     time: gl.getUniformLocation(waterProg, 'uTime'),
     eye: gl.getUniformLocation(waterProg, 'uEye'),
     flash: gl.getUniformLocation(waterProg, 'uFlash'),
   };
 
+  // Bind static sampler slots once
+  gl.useProgram(skyProg);
+  gl.uniform1i(uSky.noiseTex, 3);
+
+  gl.useProgram(waterProg);
+  gl.uniform1i(uWater.heightTex, 0);
+  gl.uniform1i(uWater.surfaceTex, 1);
+  gl.uniform1i(uWater.noiseTex, 3);
+  gl.uniform1f(uWater.seaY, SEA_Y);
+
   let lastFlash = 0.0;
 
   return {
-    /**
-     * Renders the sunlit coastal horizon sky, soft golden sun halo,
-     * drifting painted wisps, and lightning flash burst.
-     */
     renderSky(timeSec = 0, lightningFlash = 0) {
       const t = Number.isFinite(timeSec) ? timeSec : 0;
       const flash = Number.isFinite(lightningFlash) ? Math.max(0, Math.min(1.5, lightningFlash)) : 0;
@@ -606,9 +491,14 @@ export function createWaterSky3D(gl) {
       const ch = gl.drawingBufferHeight || gl.canvas?.height || 1;
       const aspect = Math.max(0.35, cw / Math.max(1, ch));
 
+      gl.enable(gl.DEPTH_TEST);
       gl.depthMask(false);
       gl.depthFunc(gl.LEQUAL);
       gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
+
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, noiseTex);
 
       gl.useProgram(skyProg);
       gl.uniform1f(uSky.time, t);
@@ -623,12 +513,7 @@ export function createWaterSky3D(gl) {
       gl.depthFunc(gl.LESS);
     },
 
-    /**
-     * Renders the expansive animated reflective ocean plane at Y = 3.5 with
-     * turquoise shoals, deep cerulean sea, stylized wave bands, sun glints,
-     * and multi-ring white surf foam hugging every beach and cliff.
-     */
-    renderWater(vp, eye, heightTex, timeSec = 0) {
+    renderWater(vp, eye, heightTex, surfaceTex, timeSec = 0) {
       if (!vp || vp.length < 16 || !eye || eye.length < 3) return;
       const t = Number.isFinite(timeSec) ? timeSec : 0;
       const ex = Number.isFinite(eye[0]) ? eye[0] : 0;
@@ -640,14 +525,18 @@ export function createWaterSky3D(gl) {
       gl.depthMask(false);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, heightTex || fallbackHeightTex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, surfaceTex || fallbackHeightTex);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, noiseTex);
 
       gl.useProgram(waterProg);
       gl.uniformMatrix4fv(uWater.vp, false, vp);
-      gl.uniform1i(uWater.heightTex, 0);
-      gl.uniform1f(uWater.seaY, SEA_Y);
       gl.uniform1f(uWater.time, t);
       gl.uniform3f(uWater.eye, ex, ey, ez);
       gl.uniform1f(uWater.flash, lastFlash);

@@ -220,7 +220,9 @@ export function createCamera3D(canvas, options = {}) {
 
   // Pointer & gesture tracking
   const activePointers = new Map();
-  let dragMode = null; // 'orbit' | 'pan' | 'pinch' | null
+  let dragMode = null; // 'orbit' | 'pan' | 'pinch' | 'carve' | null
+  let carveAfter = 0;
+  let lastPinchAngle = 0;
   let lastPinchDist = 0;
   let lastPinchMidX = 0;
   let lastPinchMidY = 0;
@@ -280,14 +282,21 @@ export function createCamera3D(canvas, options = {}) {
     if (activePointers.size === 1) {
       hadMultiTouch = false;
       const isPanButton = e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey);
-      dragMode = isPanButton ? 'pan' : 'orbit';
+      const carve = !isPanButton && e.button === 0 && options.canCarve?.();
+      dragMode = isPanButton ? 'pan' : carve ? 'carve' : 'orbit';
       state.isDragging = true;
       state.velYaw = 0;
       state.velPitch = 0;
       state.velTx = 0;
       state.velTz = 0;
 
-      if (e.button === 0 || e.pointerType === 'touch') {
+      if (carve) {
+        // Leave a short touch chord window for pinch/pan. A quick tap
+        // fires on release during this window, mouse and pen fire immediately.
+        tapCandidate = null;
+        carveAfter = lastInteractTime + (e.pointerType === 'touch' ? 95 : 0);
+        pollCarve();
+      } else if (!isPanButton && (e.button === 0 || e.pointerType === 'touch')) {
         tapCandidate = {
           id: e.pointerId,
           startX: e.clientX,
@@ -312,15 +321,30 @@ export function createCamera3D(canvas, options = {}) {
       const p0 = pts[0];
       const p1 = pts[1];
       lastPinchDist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      lastPinchAngle = Math.atan2(p1.y - p0.y, p1.x - p0.x);
       lastPinchMidX = (p0.x + p1.x) * 0.5;
       lastPinchMidY = (p0.y + p1.y) * 0.5;
     }
   };
 
+  function cancelCarve() {
+    if (dragMode === 'carve') dragMode = null;
+  }
+
+  // Poll on the render clock so a stationary hold repeats and high-frequency
+  // pointer events never multiply casts or terrain raycasts.
+  function pollCarve() {
+    if (dragMode !== 'carve') return;
+    if (!options.canCarve?.()) return cancelCarve();
+    if (nowMs() < carveAfter) return;
+    const p = activePointers.values().next().value;
+    if (p) options.onCarve(p.x, p.y);
+  }
+
   const onPointerMove = (e) => {
     if (!e) return;
 
-    if (onHover) {
+    if (onHover && dragMode !== 'carve') {
       if (e.pointerType === 'mouse' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
         onHover(e.clientX, e.clientY);
       } else if (e.pointerType && e.pointerType !== 'mouse') {
@@ -353,12 +377,15 @@ export function createCamera3D(canvas, options = {}) {
         const p0 = pts[0];
         const p1 = pts[1];
         const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+        const angle = Math.atan2(p1.y - p0.y, p1.x - p0.x);
         const midX = (p0.x + p1.x) * 0.5;
         const midY = (p0.y + p1.y) * 0.5;
 
         if (lastPinchDist > 8 && dist > 8) {
           const ratio = lastPinchDist / dist;
           state.targetDist = clamp(state.targetDist * ratio, MIN_DIST, MAX_DIST);
+          const turn = angle - lastPinchAngle;
+          state.targetYaw -= Math.atan2(Math.sin(turn), Math.cos(turn));
         }
 
         const midDx = midX - lastPinchMidX;
@@ -368,12 +395,14 @@ export function createCamera3D(canvas, options = {}) {
         }
 
         lastPinchDist = dist;
+        lastPinchAngle = angle;
         lastPinchMidX = midX;
         lastPinchMidY = midY;
       }
       return;
     }
 
+    if (dragMode === 'carve') return;
     const usePan = dragMode === 'pan' || e.shiftKey;
     if (usePan) {
       const { dtx, dtz } = applyPanDelta(dx, dy);
@@ -387,8 +416,11 @@ export function createCamera3D(canvas, options = {}) {
   };
 
   const endPointer = (e, allowTap) => {
-    if (!e) return;
+    if (!e || !activePointers.has(e.pointerId)) return;
     const t = nowMs();
+    if (allowTap && dragMode === 'carve' && options.canCarve?.()) {
+      options.onCarve(e.clientX, e.clientY);
+    }
 
     if (
       allowTap &&
@@ -449,6 +481,11 @@ export function createCamera3D(canvas, options = {}) {
   const onPointerLeave = () => {
     if (onHover) onHover(null, null);
   };
+  const onBlur = () => {
+    activePointers.clear();
+    dragMode = tapCandidate = null;
+    state.isDragging = false;
+  };
 
   const onWheel = (e) => {
     if (!e) return;
@@ -479,6 +516,8 @@ export function createCamera3D(canvas, options = {}) {
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
     canvas.addEventListener('pointercancel', onPointerCancel);
+    canvas.addEventListener('lostpointercapture', onPointerCancel);
+    window.addEventListener('blur', onBlur);
     canvas.addEventListener('pointerleave', onPointerLeave);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('contextmenu', onContextMenu);
@@ -526,7 +565,7 @@ export function createCamera3D(canvas, options = {}) {
     activePointers.clear();
     tapCandidate = dragMode = null;
     Object.assign(state, {
-      targetYaw: yaw, targetPitch: 0.40, targetDist: Math.min(20, state.dist),
+      targetYaw: yaw, targetPitch: 0.32, targetDist: Math.min(9.2, state.dist),
       targetTx: wx, targetTy: wy, targetTz: wz,
       velYaw: 0, velPitch: 0, velTx: 0, velTz: 0, isDragging: false, autoOrbit: false,
     });
@@ -542,11 +581,17 @@ export function createCamera3D(canvas, options = {}) {
     const dt = clamp(finiteOr(dtRaw, 1 / 60), 0.0, 0.1);
 
     if (shot) {
-      const u = clamp((nowMs() - shot.startedAt) / 520, 0, 1);
+      const elapsedMs = Math.max(0, nowMs() - shot.startedAt);
+      const u = clamp(elapsedMs / 950, 0, 1);
       const t = 1 - (1 - u) ** 4 * (1 + 4 * u);
-      state.yaw = shot.yaw + (state.targetYaw - shot.yaw) * t;
+      const driftSec = Math.max(0, (elapsedMs - 300) * 0.001);
+      // After the quick dolly arrives, keep a subtle slow-mo orbit & creep-in
+      // so the final kill stays alive like a Fortnite Victory Royale slowdown.
+      const orbitDrift = driftSec * 0.16;
+      const distCreep = clamp((elapsedMs - 850) / 1600, 0, 1) * 2.2;
+      state.yaw = shot.yaw + (state.targetYaw - shot.yaw) * t + orbitDrift;
       state.pitch = shot.pitch + (state.targetPitch - shot.pitch) * t;
-      state.dist = shot.dist + (state.targetDist - shot.dist) * t;
+      state.dist = Math.max(5.5, shot.dist + (state.targetDist - shot.dist) * t - distCreep);
       state.tx = shot.tx + (state.targetTx - shot.tx) * t;
       state.ty = shot.ty + (state.targetTy - shot.ty) * t;
       state.tz = shot.tz + (state.targetTz - shot.tz) * t;
@@ -648,8 +693,9 @@ export function createCamera3D(canvas, options = {}) {
     let ez = tz + state.dist * cosP * cosY;
 
     // Keep camera eye above ocean plane when swooping down low
-    if (ey < MIN_EYE_Y) {
-      ey = MIN_EYE_Y;
+    const floorEyeY = shot ? 5.2 : MIN_EYE_Y;
+    if (ey < floorEyeY) {
+      ey = floorEyeY;
     }
 
     // Apply subtle multi-frequency impact shake
@@ -702,6 +748,8 @@ export function createCamera3D(canvas, options = {}) {
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerCancel);
+      canvas.removeEventListener('lostpointercapture', onPointerCancel);
+      window.removeEventListener('blur', onBlur);
       canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('contextmenu', onContextMenu);
@@ -717,6 +765,8 @@ export function createCamera3D(canvas, options = {}) {
 
   return {
     state,
+    pollCarve,
+    cancelCarve,
     update,
     getMatrices,
     reset,

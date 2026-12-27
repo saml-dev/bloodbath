@@ -28,7 +28,7 @@ const civWasmModule = new WebAssembly.Module(readFileSync(resolve(WEB_ROOT, "civ
 const MIN_TIME_MS = 1200;
 const MAX_TIME_MS = 3_600_000;
 const MAX_BODY_BYTES = 2048;
-const MAX_SCORE_BODY_BYTES = 18432;
+const MAX_SCORE_BODY_BYTES = 32768;
 const MAX_STORED_ENTRIES = 1_000_000;
 const MAX_TRACKED_PLAYERS = 25_000;
 const RUN_TOKEN_TTL_MS = 3_600_000;
@@ -101,14 +101,16 @@ function loadLocalMetrics() {
         }
       }
       parsed.players = safePlayers;
+      parsed.powers = { total: 0, party: 0, zap: 0, meteor: 0, freeze: 0, tornado: 0, fire: 0, blackhole: 0, deathray: 0, ...(parsed.powers || {}) };
+      parsed.combos = { total: 0, firenado: 0, thundernado: 0, blizzardnado: 0, volcano: 0, shatter: 0, rave: 0, steam: 0, prism: 0, collapse: 0, lens: 0, ...(parsed.combos || {}) };
       return parsed;
     }
   } catch {}
   return {
     rounds: { started: 0, completed: 0, abandoned: 0, durationSumMs: 0, fastestMs: null as number | null },
     villagers: { killed: 0, drowned: 0, burned: 0, direct: 0 },
-    powers: { total: 0, party: 0, zap: 0, meteor: 0, freeze: 0, tornado: 0, fire: 0 },
-    combos: { total: 0, firenado: 0, thundernado: 0, blizzardnado: 0, volcano: 0, shatter: 0, rave: 0, steam: 0 },
+    powers: { total: 0, party: 0, zap: 0, meteor: 0, freeze: 0, tornado: 0, fire: 0, blackhole: 0, deathray: 0 },
+    combos: { total: 0, firenado: 0, thundernado: 0, blizzardnado: 0, volcano: 0, shatter: 0, rave: 0, steam: 0, prism: 0, collapse: 0, lens: 0 },
     devices: { mobile: 0, desktop: 0 },
     players: Object.create(null) as Record<string, { rounds: number; completed: number; kills: number }>,
     recent: [] as unknown[],
@@ -406,8 +408,8 @@ const server = Bun.serve({
       const direct = clampInt(body.direct, 0, Math.max(0, kills - drowned - burned));
       const pObj = (body.powers && typeof body.powers === "object" && !Array.isArray(body.powers)) ? (body.powers as Record<string, unknown>) : {};
       const cObj = (body.combos && typeof body.combos === "object" && !Array.isArray(body.combos)) ? (body.combos as Record<string, unknown>) : {};
-      const pKeys = ["party", "zap", "meteor", "freeze", "tornado", "fire"] as const;
-      const cKeys = ["firenado", "thundernado", "blizzardnado", "volcano", "shatter", "rave", "steam"] as const;
+      const pKeys = ["party", "zap", "meteor", "freeze", "tornado", "fire", "blackhole", "deathray"] as const;
+      const cKeys = ["firenado", "thundernado", "blizzardnado", "volcano", "shatter", "rave", "steam", "prism", "collapse", "lens"] as const;
       let pSum = 0;
       const pVals: Record<string, number> = {};
       for (const k of pKeys) {
@@ -592,22 +594,33 @@ const server = Bun.serve({
     if (req.method === "GET" && url.pathname === "/api/replay") {
       const entryId = sanitizeEntryId(url.searchParams.get("id"));
       if (!entryId) return jsonResp({ ok: false, error: "Invalid replay ID." }, 400);
-      const top10Raw = sortedEntries().slice(0, 10);
-      const idx = top10Raw.findIndex((r) => r.entryId === entryId && r.replayJson);
+      const sorted = sortedEntries();
+      const idx = sorted.findIndex((r) => r.entryId === entryId && r.replayJson);
       if (idx < 0) return jsonResp({ ok: false, error: "Replay not found." }, 404);
-      const row = top10Raw[idx]!;
+      const row = sorted[idx]!;
       try {
-        return jsonResp({
-          ok: true,
-          entry: {
-            rank: idx + 1,
-            name: row.name,
-            xUsername: row.xUsername || null,
-            timeMs: row.timeMs,
-            powersUsed: row.powersUsed,
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            entry: {
+              rank: idx + 1,
+              name: row.name,
+              xUsername: row.xUsername ? sanitizeXUsername(row.xUsername) || null : null,
+              timeMs: row.timeMs,
+              powersUsed: row.powersUsed,
+            },
+            replay: JSON.parse(row.replayJson!),
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=300",
+              "X-Robots-Tag": "noindex",
+              "X-Content-Type-Options": "nosniff",
+            },
           },
-          replay: JSON.parse(row.replayJson!),
-        });
+        );
       } catch {
         return jsonResp({ ok: false, error: "Replay unavailable." }, 404);
       }
@@ -726,7 +739,7 @@ const server = Bun.serve({
         });
         isNewBest = true;
       } else if (verifiedTimeMs < cur.timeMs) {
-        cur.entryId = cur.entryId || makeEntryId();
+        cur.entryId = makeEntryId();
         cur.name = finalName;
         cur.xUsername = xSession?.xUsername ?? null;
         cur.xUserId = xSession?.xId ?? null;
@@ -748,17 +761,22 @@ const server = Bun.serve({
       const myIdx = sorted.findIndex((r) => r.playerId === effectivePlayerId);
       const aheadOfRun = sorted.filter((r) => r.timeMs <= verifiedTimeMs && r.playerId !== effectivePlayerId).length;
       const runRank = (isNewBest && myIdx >= 0) ? (myIdx + 1) : (aheadOfRun + 1);
+      const myEntry = store.get(effectivePlayerId);
+      const replayId = myEntry?.replayJson && myEntry.entryId ? myEntry.entryId : null;
+      const tenthMs = sorted.length >= 10 ? sorted[9]!.timeMs : null;
 
       return jsonResp({
         ok: true,
         name: finalName,
         xUsername: xSession?.xUsername ?? null,
         timeMs: verifiedTimeMs,
-        bestMs: store.get(effectivePlayerId)?.timeMs ?? verifiedTimeMs,
+        bestMs: myEntry?.timeMs ?? verifiedTimeMs,
         rank: myIdx >= 0 ? myIdx + 1 : aheadOfRun + 1,
         runRank,
         isTop10: runRank <= 10,
         isNewBest,
+        replayId,
+        tenthMs,
         top10: getTop10(effectivePlayerId, xSession?.xId ?? ""),
         totalPlayers: store.size,
       });

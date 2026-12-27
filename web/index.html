@@ -30,7 +30,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Anton&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles/game.css?v=64" />
+  <link rel="stylesheet" href="./styles/game.css?v=75" />
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
@@ -69,23 +69,40 @@
           <span class="pg-timer" id="pg-timer" title="Speedrun timer">0.00s</span>
         </div>
         <div class="meta-chips">
-          <button class="chip-btn chip-trophy" id="btn-leaderboard" title="Top 10 Fastest Runs">🏆</button>
-          <button class="chip-btn" id="btn-reset-island" title="New run">↻</button>
-          <button class="chip-btn" id="btn-sound" title="Toggle sound">🔇</button>
+          <button class="chip-btn chip-trophy" id="btn-leaderboard" title="Top 10 Fastest Runs" aria-label="Top 10 leaderboard">🏆</button>
+          <button class="chip-btn" id="btn-reset-island" title="New run" aria-label="New run">↻</button>
+          <button class="chip-btn is-muted" id="btn-sound" title="Toggle sound" aria-label="Toggle sound">
+            <svg class="icon-sound-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            </svg>
+            <svg class="icon-sound-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+              <line x1="22" y1="9" x2="16" y2="15" />
+              <line x1="16" y1="9" x2="22" y2="15" />
+            </svg>
+          </button>
         </div>
       </div>
     </div>
   </div>
 
+  <!-- Floating Combo Callouts -->
+  <div id="combo-toast-host" class="pb-combo-host" aria-live="polite"></div>
+
   <!-- Subtle Blood Wasm Flex Pill (Desktop) -->
   <div class="tech-badge">
     <strong>BLOODBATH</strong>
-    <span id="tech-stats">10,000 · 0.60ms · 120fps · 13KB</span>
+    <span id="tech-stats">10,000 · 0.60ms · 120fps · 16KB</span>
   </div>
 
   <!-- Tactile Vector-Icon Bottom Power Dock -->
   <div id="power-dock-host"></div>
 
-  <script type="module" src="./js/app-3d.js?v=64"></script>
+  <!-- Subtle Control Hint Pill -->
+  <div id="control-hint" class="pb-hint-pill" aria-hidden="true"></div>
+
+  <script type="module" src="./js/app-3d.js?v=75"></script>
 </body>
 </html>

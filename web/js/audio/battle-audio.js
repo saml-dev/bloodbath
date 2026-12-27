@@ -6,10 +6,11 @@ export function createBattleAudio() {
   const gestures = ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'keydown', 'click'];
   const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
   const sources = new Set();
+  const stealable = [];
   const random = Math.random;
   let enabled = false;
   let ctx, limiter, bus, noise, bassWave, unlockEl, iosSessionUnlocked = false, listening = false, resuming = false;
-  let wind, fire, nextSnap = 0, nextBeat = 0, step = 0, rave = false;
+  let wind, fire, holeBuildup = null, nextSnap = 0, nextBeat = 0, step = 0, rave = false;
   let living = -1, drowned = 0, burned = 0, direct = 0;
 
   function listen(on) {
@@ -23,7 +24,10 @@ export function createBattleAudio() {
 
   function syncState() {
     resuming = false;
-    listen(enabled && ctx.state !== 'running');
+    if (ctx && (ctx.state === 'interrupted' || ctx.state === 'suspended')) {
+      iosSessionUnlocked = false;
+    }
+    listen(enabled && (ctx?.state !== 'running' || !iosSessionUnlocked));
   }
 
   function unlockIosPlayback() {
@@ -47,7 +51,10 @@ export function createBattleAudio() {
       if (unlockEl) {
         const p = unlockEl.play();
         if (p && typeof p.then === 'function') {
-          p.then(() => { iosSessionUnlocked = true; }, () => {});
+          p.then(() => {
+            iosSessionUnlocked = true;
+            if (ctx?.state === 'running') listen(false);
+          }, () => {});
         } else {
           iosSessionUnlocked = true;
         }
@@ -71,7 +78,7 @@ export function createBattleAudio() {
         }
         ctx.onstatechange = syncState;
         limiter = ctx.createDynamicsCompressor();
-        limiter.threshold.value = -12;
+        limiter.threshold.value = -8;
         limiter.knee.value = 10;
         limiter.ratio.value = 6;
         limiter.attack.value = 0.002;
@@ -107,7 +114,7 @@ export function createBattleAudio() {
       silent.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
       silent.connect(ctx.destination);
       silent.start();
-      if (ctx.state === 'running') listen(false);
+      if (ctx.state === 'running' && iosSessionUnlocked) listen(false);
     } catch {
       // A blocked context can be retried on the next eligible gesture.
       resuming = false;
@@ -123,39 +130,75 @@ export function createBattleAudio() {
     return bus;
   }
 
+  function stopHoleBuildup(t) {
+    if (!holeBuildup) return;
+    const prev = holeBuildup;
+    holeBuildup = null;
+    try {
+      prev.gain.gain.setTargetAtTime(0, t, 0.008);
+      for (const s of prev.sources) {
+        try { s.stop(t + 0.045); } catch {}
+      }
+    } catch {}
+  }
+
   // Retire the whole mix, including hits scheduled in the future. A fast
   // unmute or reset gets a fresh bus and can't bring back a previous tail.
   function fadeOut() {
     wind = fire = null;
+    holeBuildup = null;
     nextBeat = nextSnap = step = 0;
+    stealable.length = 0;
     if (!bus) return;
     const now = ctx.currentTime;
-    bus.gain.setTargetAtTime(0, now, 0.005);
-    for (const source of sources) source.stop(now + 0.04);
+    try { bus.gain.setTargetAtTime(0, now, 0.005); } catch {}
+    for (const source of sources) {
+      try { source.stop(now + 0.04); } catch {}
+    }
     sources.clear();
     bus = null;
   }
 
-  function setEnabled(value) {
+  function setEnabled(value, fromGesture = true) {
     enabled = Boolean(value);
     if (!enabled) fadeOut();
     listen(enabled && (ctx?.state !== 'running' || !iosSessionUnlocked));
-    if (enabled) unlock();
+    const canUnlockNow = fromGesture && (host?.navigator?.userActivation?.isActive ?? true);
+    if (enabled && canUnlockNow) unlock();
   }
 
   function ended(event) {
-    sources.delete(event.target);
+    const target = event.target;
+    sources.delete(target);
+    const idx = stealable.indexOf(target);
+    if (idx !== -1) stealable.splice(idx, 1);
   }
 
-  function start(source, time, duration) {
+  function evictStealable(t, maxEvict = 3) {
+    let evicted = 0;
+    while (evicted < maxEvict && stealable.length > 0) {
+      const victim = stealable.shift();
+      if (!sources.has(victim)) continue;
+      sources.delete(victim);
+      try { victim.stop(t); } catch {}
+      evicted++;
+    }
+    return evicted;
+  }
+
+  function start(source, time, duration, isStealable = false) {
     sources.add(source);
+    if (isStealable) {
+      stealable.push(source);
+      if (stealable.length > 32) stealable.shift();
+    }
     source.onended = ended;
     if (source.buffer) source.start(time, random() * noise.duration);
     else source.start(time);
     if (duration) source.stop(time + duration);
   }
 
-  function envelope(node, time, duration, peak, attack) {
+  function envelope(node, time, duration, peak, attack, dest) {
     const volume = ctx.createGain();
     const gain = volume.gain;
     gain.setValueAtTime(0, time);
@@ -165,7 +208,7 @@ export function createBattleAudio() {
     gain.exponentialRampToValueAtTime(peak * 0.001, time + duration - 0.004);
     gain.linearRampToValueAtTime(0, time + duration);
     node.connect(volume);
-    volume.connect(output());
+    volume.connect(dest || output());
   }
 
   // The initial transient settles in a few milliseconds. Only a small
@@ -194,27 +237,45 @@ export function createBattleAudio() {
     return { source, filter };
   }
 
-  function rush(t, from, to, length, level, attack = 0.004, q = 0.8, type = 'bandpass') {
+  function rush(t, from, to, length, level, attack = 0.004, q = 0.8, type = 'bandpass', dest, isStealable = false) {
     const { source, filter } = filteredNoise(from, q, type);
     filter.frequency.setValueAtTime(from, t);
     filter.frequency.exponentialRampToValueAtTime(to, t + attack + (length - attack) * 0.4);
+    envelope(filter, t, length, level, attack, dest);
+    start(source, t, length, isStealable);
+    return source;
+  }
+
+  function chime(t, hz, length, level, type = 'sine', attack = 0.002) {
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(hz, t);
+    osc.frequency.exponentialRampToValueAtTime(hz * 0.992, t + length);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = 6.5;
+    filter.frequency.value = hz;
+    osc.connect(filter);
     envelope(filter, t, length, level, attack);
-    start(source, t, length);
+    start(osc, t, length);
   }
 
   // Check the budget once per gesture so a layered hit keeps all its parts.
-  // Reserve room above the normal limit for combos and finish flourishes.
-  function cue(spacing, render, limit = 32) {
+  // Evict oldest stealable ambient/loss voices so direct player casts aren't dropped.
+  function cue(spacing, render, limit = 32, canSteal = true) {
     let last = -Infinity;
-    return () => {
+    return (variant) => {
       if (!enabled) return;
       if (!ctx || ctx.state !== 'running') unlock();
       // The first cast can occur in the same event that called resume().
       if (!ctx || (ctx.state !== 'running' && !resuming)) return;
       const t = ctx.currentTime;
-      if (t - last < spacing || sources.size >= limit) return;
+      if (t - last < spacing) return;
+      if (sources.size >= limit) {
+        if (!canSteal || !evictStealable(t, 3) || sources.size >= limit) return;
+      }
       last = t;
-      render(t, 0.95 + random() * 0.1);
+      render(t, 0.95 + random() * 0.1, variant);
     };
   }
 
@@ -224,59 +285,134 @@ export function createBattleAudio() {
     rush(t + 0.018, 132 * p, 68, 1.12, level * 3.5, 0.055, 0.75);
   }
 
-  function thunder(t, p) {
+  function thunder(t, p, scale = 1) {
     // A split crack, then two overlapping rolls at different distances.
-    rush(t, 3300 * p, 840, 0.095, 0.34, 0.001);
-    rush(t + 0.029, 1560, 330, 0.26, 0.54, 0.002, 0.65);
-    strike(t + 0.036, 67 * p, 0.56, 0.32);
-    rush(t + 0.05, 240 * p, 89, 1.04, 1.65, 0.03, 0.7);
-    rush(t + 0.19, 118, 61, 1.16, 1.34, 0.12, 0.85);
+    rush(t, 3300 * p, 840, 0.095, 0.34 * scale, 0.001);
+    rush(t + 0.029, 1560, 330, 0.26, 0.54 * scale, 0.002, 0.65);
+    strike(t + 0.036, 67 * p, 0.56, 0.32 * scale);
+    rush(t + 0.05, 240 * p, 89, 1.04, 1.65 * scale, 0.03, 0.7);
+    rush(t + 0.19, 118, 61, 1.16, 1.34 * scale, 0.12, 0.85);
   }
 
-  function fracture(t, p) {
-    rush(t, 1850 * p, 620, 0.095, 0.37, 0.002);
-    rush(t + 0.027, 3800 * p, 1900, 0.14, 0.22, 0.002, 2.6);
-    rush(t + 0.076, 1150 * p, 910, 0.23, 0.4, 0.003, 4);
+  function fracture(t, p, scale = 1) {
+    rush(t, 1850 * p, 620, 0.095, 0.37 * scale, 0.002);
+    rush(t + 0.027, 3800 * p, 1900, 0.14, 0.22 * scale, 0.002, 2.6);
+    rush(t + 0.076, 1150 * p, 910, 0.23, 0.4 * scale, 0.003, 4);
   }
 
-  function spin(t, p) {
-    rush(t, 130, 245 * p, 0.92, 1.64, 0.18, 2, 'lowpass');
-    rush(t + 0.13, 490 * p, 148, 0.97, 0.56, 0.16, 1.3);
+  function spin(t, p, scale = 1) {
+    rush(t, 130, 245 * p, 0.92, 1.64 * scale, 0.18, 2, 'lowpass');
+    rush(t + 0.13, 490 * p, 148, 0.97, 0.56 * scale, 0.16, 1.3);
   }
 
-  function drum(t, hz, level) {
-    strike(t, hz, 0.38, level);
-    rush(t, 760, 270, 0.09, level * 1.45, 0.003);
+  function drum(t, hz, level, isStealable = false) {
+    const osc = ctx.createOscillator();
+    osc.setPeriodicWave(bassWave);
+    osc.frequency.setValueAtTime(hz * 1.55, t);
+    osc.frequency.exponentialRampToValueAtTime(hz, t + 0.026);
+    osc.frequency.exponentialRampToValueAtTime(hz * 0.92, t + 0.38);
+    envelope(osc, t, 0.38, level, 0.004);
+    start(osc, t, 0.38, isStealable);
+    rush(t, 760, 270, 0.09, level * 1.45, 0.003, 0.8, 'bandpass', undefined, isStealable);
   }
 
+  // Routine single-cast gains pulled back ~25-30% for dynamic headroom against flagship combos
   const playMeteorLaunch = cue(0.06, (t, p) => {
     // Crest just before contact, leaving space for the impact.
-    rush(t, 235 * p, 95, 0.46, 1.26, 0.225, 0.78);
-    rush(t, 1220 * p, 340, 0.35, 0.36, 0.17);
+    rush(t, 235 * p, 95, 0.46, 0.90, 0.225, 0.78);
+    rush(t, 1220 * p, 340, 0.35, 0.26, 0.17);
   });
   const playMeteorImpact = cue(0.05, (t, p) => {
-    boom(t, p, 0.48);
-    rush(t + 0.065, 1240 * p, 390, 0.39, 0.28, 0.012);
+    boom(t, p, 0.34);
+    rush(t + 0.065, 1240 * p, 390, 0.39, 0.20, 0.012);
   });
-  const playLightning = cue(0.055, thunder);
+  const playLightning = cue(0.055, (t, p) => thunder(t, p, 0.72));
   const playFreeze = cue(0.09, (t, p) => {
-    rush(t, 380, 1240, 0.52, 0.3, 0.11, 1.4);
-    rush(t, 194 * p, 110, 0.68, 1.2, 0.08, 1.6);
-    fracture(t + 0.115, p);
+    rush(t, 380, 1240, 0.52, 0.22, 0.11, 1.4);
+    rush(t, 194 * p, 110, 0.68, 0.86, 0.08, 1.6);
+    fracture(t + 0.115, p, 0.72);
+    // Crisp crystalline glass chimes
+    chime(t + 0.035, 2480 * p, 0.28, 0.08, 'sine');
+    chime(t + 0.08, 3720 * p, 0.24, 0.06, 'triangle');
+    chime(t + 0.135, 4960 * p, 0.20, 0.045, 'sine');
   });
   const playVortex = cue(0.13, (t, p) => {
-    spin(t, p);
-    rush(t + 0.31, 94 * p, 67, 0.98, 1.38, 0.16);
+    spin(t, p, 0.72);
+    rush(t + 0.31, 94 * p, 67, 0.98, 0.98, 0.16);
   });
   const playFirestorm = cue(0.09, (t, p) => {
-    strike(t, 78 * p, 0.45, 0.25);
-    rush(t, 270, 990 * p, 0.48, 0.58, 0.075);
-    rush(t + 0.045, 455, 142, 1.02, 1.27, 0.09, 0, 'lowpass');
+    strike(t, 78 * p, 0.45, 0.18);
+    rush(t, 270, 990 * p, 0.48, 0.42, 0.075);
+    rush(t + 0.045, 455, 142, 1.02, 0.92, 0.09, 0, 'lowpass');
   });
+  function pressure(t, from, to, length, level, attack, dest) {
+    const osc = ctx.createOscillator();
+    osc.setPeriodicWave(bassWave);
+    osc.frequency.setValueAtTime(from, t);
+    osc.frequency.exponentialRampToValueAtTime(to, t + length);
+    envelope(osc, t, length, level, attack, dest);
+    start(osc, t, length);
+    return osc;
+  }
+  const playBlackHole = cue(0.2, (t, p) => {
+    stopHoleBuildup(t);
+    const hg = ctx.createGain();
+    hg.gain.setValueAtTime(1, t);
+    hg.connect(output());
+    const hs = [
+      pressure(t, 104 * p, 31, 1.6, 0.26, 0.078, hg),
+      pressure(t, 36, 63 * p, 2.57, 0.17, 1.44, hg),
+      rush(t, 860, 74, 1.12, 0.62, 0.094, 1.6, 'bandpass', hg),
+      rush(t + 0.28, 97, 620, 2.27, 0.50, 1.91, 2.1, 'bandpass', hg),
+    ];
+    holeBuildup = { gain: hg, sources: hs };
+  });
+  const playBlackHoleImplodeCue = cue(0.2, (t, p, supercharged) => {
+    stopHoleBuildup(t);
+    rush(t, 240, 3300, 0.108, 0.43, 0.068, 2.8);
+    boom(t + 0.088, 0.83 * p, supercharged ? 0.73 : 0.54);
+    pressure(t + 0.093, 79 * p, 24, 1.1, 0.31, 0.007);
+    if (supercharged) rush(t + 0.12, 1800, 160, 0.84, 0.54, 0.02);
+  }, 52);
+  const playBlackHoleImplode = (supercharged) => {
+    if (ctx) stopHoleBuildup(ctx.currentTime);
+    playBlackHoleImplodeCue(supercharged);
+  };
+  const playDeathRay = cue(0.1, (t, p) => {
+    pressure(t, 137 * p, 39, 0.34, 0.24, 0.006);
+    rush(t, 4300, 980, 0.13, 0.13, 0.002, 1.3);
+    rush(t, 320, 92, 0.46, 0.74, 0.01, 0.8);
+    rush(t + 0.05, 930, 2650 * p, 0.24, 0.12, 0.073, 2.2);
+  });
+  const playPrismRefract = cue(0.32, (t, p) => {
+    strike(t, 49 * p, 0.7, 0.42);
+    pressure(t, 74 * p, 69 * p, 0.73, 0.19, 0.02);
+    fracture(t, p);
+    for (const ratio of [1, 1.503, 2.02]) {
+      rush(t + 0.018, 730 * ratio * p, 1260 * ratio, 0.73, 0.29, 0.048, 12);
+    }
+    // Prismatic crystalline sheen harmonics
+    chime(t + 0.02, 2093 * p, 0.42, 0.095, 'sine');
+    chime(t + 0.065, 3136 * p, 0.36, 0.08, 'triangle');
+    chime(t + 0.12, 4698 * p, 0.30, 0.065, 'sine');
+  }, 48);
+  const playGravityLensCue = cue(0.28, (t, p) => {
+    stopHoleBuildup(t);
+    pressure(t, 42, 147, 0.19, 0.48, 0.1);
+    rush(t, 180, 2400, 0.19, 0.61, 0.09, 1.7);
+    boom(t + 0.127, 0.77 * p, 0.81);
+    rush(t + 0.16, 2900, 91, 0.81, 0.53, 0.014);
+    strike(t + 0.24, 58 * p, 1.52, 0.39, 0.036);
+    rush(t + 0.24, 140, 45, 1.85, 1.56, 0.19);
+  }, 56);
+  const playGravityLens = () => {
+    if (ctx) stopHoleBuildup(ctx.currentTime);
+    playGravityLensCue();
+  };
   const playTikiParty = cue(0.12, (t, p) => {
-    drum(t, 87 * p, 0.25);
-    drum(t + 0.105, 124 * p, 0.14);
-    drum(t + 0.27, 65 * p, 0.29);
+    drum(t, 87 * p, 0.18);
+    drum(t + 0.105, 124 * p, 0.10);
+    drum(t + 0.27, 65 * p, 0.21);
   });
 
   const playFirenado = cue(0.18, (t, p) => {
@@ -286,7 +422,7 @@ export function createBattleAudio() {
   }, 44);
   const playThundernado = cue(0.18, (t, p) => {
     spin(t, p);
-    thunder(t + 0.095, p);
+    thunder(t + 0.095, p, 0.96);
   }, 44);
   const playBlizzardnado = cue(0.18, (t, p) => {
     spin(t, p);
@@ -300,29 +436,37 @@ export function createBattleAudio() {
     rush(t + 0.31, 590, 90, 1.71, 1.16, 0.11, 0, 'lowpass');
   }, 48);
   const playIceShatter = cue(0.085, (t, p) => {
-    strike(t, 92 * p, 0.39, 0.24);
-    fracture(t, p);
-    rush(t + 0.1, 2450, 920, 0.45, 0.21, 0.04, 1.7);
+    strike(t, 92 * p, 0.39, 0.19);
+    fracture(t, p, 0.88);
+    rush(t + 0.1, 2450, 920, 0.45, 0.18, 0.04, 1.7);
+    // Sharp glassy shatter chimes
+    chime(t + 0.01, 2860 * p, 0.22, 0.09, 'triangle');
+    chime(t + 0.045, 4180 * p, 0.18, 0.07, 'sine');
+    chime(t + 0.09, 5580 * p, 0.15, 0.05, 'sine');
   }, 44);
   const playRaveDrop = cue(0.22, (t, p) => {
-    rush(t, 640, 150, 0.28, 0.72, 0.09);
-    boom(t + 0.105, 0.94 * p, 0.48);
-    drum(t + 0.34, 73, 0.24);
+    rush(t, 640, 150, 0.28, 0.56, 0.09);
+    boom(t + 0.105, 0.94 * p, 0.38);
+    drum(t + 0.34, 73, 0.19);
   }, 44);
   const playSteamQuench = cue(0.1, (t, p) => {
-    rush(t, 310 * p, 116, 0.64, 1.22, 0.021, 0.8);
-    rush(t, 2000, 740, 0.88, 0.29, 0.058, 0.65);
-    rush(t + 0.094, 3600, 1800, 0.6, 0.12, 0.11);
+    rush(t, 310 * p, 116, 0.64, 0.92, 0.021, 0.8);
+    rush(t, 2000, 740, 0.88, 0.22, 0.058, 0.65);
+    rush(t + 0.094, 3600, 1800, 0.6, 0.09, 0.11);
   }, 44);
 
   const playSelectPower = cue(0.038, (t, p) => {
-    strike(t, 155 * p, 0.107, 0.12, 0.002);
-    rush(t, 930, 530, 0.046, 0.16, 0.002);
+    strike(t, 155 * p, 0.107, 0.09, 0.002);
+    rush(t, 930, 530, 0.046, 0.12, 0.002);
   }, 44);
 
-  function playReset() {
+  function clear() {
     fadeOut();
     living = -1;
+  }
+
+  function playReset() {
+    clear();
     resetSound();
   }
   const resetSound = cue(0.08, t => {
@@ -341,7 +485,45 @@ export function createBattleAudio() {
     drum(t, 64, 0.48);
     rush(t, 560, 68, 1.18, 0.64, 0.016);
     strike(t + 0.02, 55, 1.35, 0.24, 0.045);
-  }, Infinity);
+  }, Infinity, false);
+
+  const playFinalBloodBurst = cue(0.4, (t, p) => {
+    // Visceral wet low-end arterial burst + sub thump for the 3D blood crown eruption.
+    strike(t, 44 * p, 0.92, 0.72, 0.003);
+    pressure(t, 92 * p, 29, 0.56, 0.52, 0.005);
+    rush(t, 520 * p, 118, 0.34, 1.35, 0.004, 0.75, 'lowpass');
+    rush(t + 0.014, 980 * p, 260, 0.26, 0.78, 0.006, 2.4, 'bandpass');
+    rush(t + 0.048, 1620 * p, 410, 0.29, 0.54, 0.014, 3.2, 'bandpass');
+    rush(t + 0.11, 2150 * p, 620, 0.24, 0.34, 0.018, 2.8, 'bandpass');
+    rush(t + 0.18, 340 * p, 110, 0.48, 0.62, 0.03, 1.2, 'lowpass');
+  }, Infinity, false);
+
+  const playTitleSlam = cue(0.4, (t, p) => {
+    // Cinematic deep anvil/sub slam with dark metallic tail when ANNIHILATED slams on screen.
+    boom(t, 0.78 * p, 0.82);
+    pressure(t, 82 * p, 28, 1.45, 0.58, 0.004);
+    drum(t, 58 * p, 0.52);
+    for (const [hz, len, amp, kind] of [
+      [318, 1.35, 0.16, 'triangle'],
+      [477, 1.15, 0.12, 'sawtooth'],
+      [762, 0.92, 0.09, 'triangle'],
+      [1190, 0.65, 0.06, 'sine'],
+    ]) {
+      const osc = ctx.createOscillator();
+      osc.type = kind;
+      osc.frequency.setValueAtTime(hz * p, t);
+      osc.frequency.exponentialRampToValueAtTime(hz * p * 0.96, t + len);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.Q.value = 5.5;
+      filter.frequency.setValueAtTime(hz * p * 1.4, t);
+      filter.frequency.exponentialRampToValueAtTime(hz * p * 0.72, t + len);
+      osc.connect(filter);
+      envelope(filter, t, len, amp, 0.002);
+      start(osc, t, len);
+    }
+    rush(t + 0.008, 2800 * p, 340, 1.15, 0.28, 0.004, 1.8, 'bandpass');
+  }, Infinity, false);
 
   function finish(record) {
     return cue(0.6, t => {
@@ -366,8 +548,8 @@ export function createBattleAudio() {
   function ambience(layer, t, count, isWind) {
     if (!count) {
       if (layer) {
-        layer.gain.setTargetAtTime(0, t, 0.026);
-        layer.source.stop(t + 0.18);
+        try { layer.gain.setTargetAtTime(0, t, 0.026); } catch {}
+        try { layer.source.stop(t + 0.18); } catch {}
       }
       return null;
     }
@@ -404,13 +586,13 @@ export function createBattleAudio() {
     if (sources.size < 26) {
       const level = 0.105 + Math.min(4, count) * 0.014;
       if (electric) {
-        if (step % 2 === 0) drum(nextBeat, 54, level * 1.65);
-        else if (step === 3 || step === 7) drum(nextBeat, 102, level * 0.78);
-        else rush(nextBeat, 2100, 1040, 0.092, 0.12, 0.007);
+        if (step % 2 === 0) drum(nextBeat, 54, level * 1.65, true);
+        else if (step === 3 || step === 7) drum(nextBeat, 102, level * 0.78, true);
+        else rush(nextBeat, 2100, 1040, 0.092, 0.12, 0.007, 0.8, 'bandpass', undefined, true);
       } else if (step === 0 || step === 3 || step === 4 || step === 6) {
-        drum(nextBeat, step % 4 === 0 ? 75 : 117, level);
+        drum(nextBeat, step % 4 === 0 ? 75 : 117, level, true);
       } else {
-        rush(nextBeat, 1450, 810, 0.12, 0.11, 0.013);
+        rush(nextBeat, 1450, 810, 0.12, 0.11, 0.013, 0.8, 'bandpass', undefined, true);
       }
     }
     nextBeat += interval;
@@ -421,11 +603,11 @@ export function createBattleAudio() {
   function losses(t, water, heat, hit) {
     if (sources.size >= 23) return;
     if (water > 0) {
-      rush(t, 410 + random() * 180, 142, 0.23, Math.min(0.46, 0.15 + water * 0.009), 0.022);
-      if (water > 15) rush(t + 0.018, 1430, 690, 0.28, 0.14, 0.046);
+      rush(t, 410 + random() * 180, 142, 0.23, Math.min(0.46, 0.15 + water * 0.009), 0.022, 0.8, 'bandpass', undefined, true);
+      if (water > 15) rush(t + 0.018, 1430, 690, 0.28, 0.14, 0.046, 0.8, 'bandpass', undefined, true);
     }
-    if (heat > 0) rush(t + 0.016, 1540, 480, 0.15, Math.min(0.22, 0.07 + heat * 0.004));
-    if (hit > 0) rush(t, 290 + random() * 105, 130, 0.145, Math.min(0.57, 0.18 + hit * 0.008));
+    if (heat > 0) rush(t + 0.016, 1540, 480, 0.15, Math.min(0.22, 0.07 + heat * 0.004), 0.004, 0.8, 'bandpass', undefined, true);
+    if (hit > 0) rush(t, 290 + random() * 105, 130, 0.145, Math.min(0.57, 0.18 + hit * 0.008), 0.004, 0.8, 'bandpass', undefined, true);
   }
 
   function update(meta) {
@@ -439,7 +621,7 @@ export function createBattleAudio() {
       wind = ambience(wind, t, remaining ? meta[20] : 0, true);
       fire = ambience(fire, t, remaining ? meta[17] : 0, false);
       if (fire && t >= nextSnap && sources.size < 23) {
-        rush(t, 910 + random() * 1850, 420, 0.072, 0.11, 0.002);
+        rush(t, 910 + random() * 1850, 420, 0.072, 0.11, 0.002, 0.8, 'bandpass', undefined, true);
         nextSnap = t + 0.07 + random() * 0.22;
       }
       const parties = remaining ? meta[8] : 0;
@@ -453,10 +635,12 @@ export function createBattleAudio() {
   }
 
   return {
-    isEnabled: () => enabled, setEnabled, update,
+    isEnabled: () => enabled, setEnabled, update, clear,
     playMeteorLaunch, playMeteorImpact, playLightning, playFreeze, playVortex,
+    playBlackHole, playBlackHoleImplode, playDeathRay, playPrismRefract, playGravityLens,
     playFirestorm, playTikiParty, playReset, playFirenado, playThundernado,
     playBlizzardnado, playVolcanoEruption, playIceShatter, playRaveDrop,
-    playSteamQuench, playFinalKillSlowMo, playVictory, playTop10Celebration, playSelectPower,
+    playSteamQuench, playFinalKillSlowMo, playFinalBloodBurst, playTitleSlam,
+    playVictory, playTop10Celebration, playSelectPower,
   };
 }

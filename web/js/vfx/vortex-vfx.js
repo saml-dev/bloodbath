@@ -155,22 +155,23 @@ precision highp float;
 precision highp int;
 
 layout(location = 0) in vec2 aParam; // (theta, t)
+layout(location = 5) in vec4 aInstPosAct; // (wx, wy, wz, active)
+layout(location = 6) in vec2 aInstTimeElem; // (time, elem)
 
 uniform mat4 uVP;
-uniform vec3 uCenter;
-uniform float uTime;
-uniform float uActive;
 uniform int uMode; // 0 = outer sheath, 1 = inner core, 2 = ground dust skirt, 3 = top cloud collar
-uniform int uElem; // 0 = wind, 1 = firenado, 2 = stormnado, 3 = blizzardnado
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec2 vParam;
 out float vRipple;
+flat out float vTime;
+flat out float vActive;
+flat out int vElem;
 
 ${FUNNEL_COMMON_GLSL}
 
-vec3 evalSurface(float theta, float t, out float rippleOut) {
+vec3 evalSurface(float theta, float t, vec3 center, float uTime, float uActive, int uElem, out float rippleOut) {
   float hScale = funnelHeightScale(uActive);
   float rScale = funnelRadiusScale(uActive);
   float yLocal = 0.0;
@@ -233,41 +234,41 @@ vec3 evalSurface(float theta, float t, out float rippleOut) {
     float arch = max(sin(u * 3.14159265), 1e-4);
     float swirl = theta + u * 2.4 - uTime * 1.6;
     rip = sin(swirl * 5.0) * 0.55 + cos(theta * 8.0 - uTime * 2.8) * 0.45;
-    float collarBase = mix(funnelRadius(0.78) * 0.96, 7.65, pow(arch, 0.62));
+    float collarBase = mix(funnelRadius(0.78) * 0.96, 4.85, pow(arch, 0.62));
     if (u > 0.65) {
-      collarBase = mix(collarBase, 2.2, smoothstep(0.65, 1.0, u));
+      collarBase = mix(collarBase, (uElem == 1) ? 3.35 : 2.6, smoothstep(0.65, 1.0, u));
     }
-    r = (collarBase + rip * (0.35 + 0.48 * arch)) * rScale;
-    float yNorm = mix(0.80, 1.06, u) + rip * 0.014 * arch;
+    r = (collarBase + rip * (0.28 + 0.34 * arch)) * rScale;
+    float yNorm = mix(0.80, 1.04, u) + rip * 0.012 * arch;
     yLocal = yNorm * FUNNEL_HEIGHT * hScale;
   }
 
   float tForSway = (uMode == 2) ? (t * 0.17) : (uMode == 3 ? mix(0.82, 1.02, t) : t);
   vec2 sway = funnelCenterOffset(tForSway, uTime, uActive) * hScale;
   rippleOut = rip;
-  return uCenter + vec3(sway.x + r * cos(theta), yLocal, sway.y + r * sin(theta));
+  return center + vec3(sway.x + r * cos(theta), yLocal, sway.y + r * sin(theta));
 }
 
 void main() {
   float theta = aParam.x;
   float t = aParam.y;
+  vec3 center = aInstPosAct.xyz;
+  float uActive = aInstPosAct.w;
+  float uTime = aInstTimeElem.x;
+  int uElem = int(aInstTimeElem.y + 0.5);
   float rip = 0.0;
-  vec3 pos = evalSurface(theta, t, rip);
+  vec3 pos = evalSurface(theta, t, center, uTime, uActive, uElem, rip);
 
-  float dTheta = 0.035;
-  float dT = 0.018;
-  float dummy = 0.0;
-  vec3 pTh = evalSurface(theta + dTheta, t, dummy);
-  vec3 dPosT = (t > 0.96)
-    ? (pos - evalSurface(theta, t - dT, dummy))
-    : (evalSurface(theta, t + dT, dummy) - pos);
-  vec3 n = cross(dPosT, pTh - pos);
-  float nLen = length(n);
-  vNormal = (nLen > 1e-5) ? (n / nLen) : normalize(vec3(cos(theta), 0.15, sin(theta)));
+  // Fast analytic conical normal (eliminates 2 redundant evalSurface() calls per vertex!)
+  float slopeY = (uMode == 2) ? 0.55 : ((uMode == 3) ? mix(-0.45, 0.72, t) : -0.24 * t);
+  vNormal = normalize(vec3(cos(theta), slopeY + rip * 0.14, sin(theta)));
 
   vWorldPos = pos;
   vParam = aParam;
   vRipple = rip;
+  vTime = uTime;
+  vActive = uActive;
+  vElem = uElem;
   gl_Position = uVP * vec4(pos, 1.0);
 }
 `;
@@ -280,24 +281,27 @@ in vec3 vWorldPos;
 in vec3 vNormal;
 in vec2 vParam;
 in float vRipple;
+flat in float vTime;
+flat in float vActive;
+flat in int vElem;
 
 uniform vec3 uCamRight;
 uniform vec3 uCamUp;
-uniform float uTime;
-uniform float uActive;
 uniform int uMode;
-uniform int uElem;
 
 out vec4 fragColor;
 
 ${FUNNEL_COMMON_GLSL}
 
 float bandWave(float theta, float t, float freq, float twist, float speed, float offset) {
-  float ang = theta * freq + t * twist - uTime * speed + offset;
+  float ang = theta * freq + t * twist - vTime * speed + offset;
   return 0.5 + 0.5 * sin(ang);
 }
 
 void main() {
+  float uTime = vTime;
+  float uActive = vActive;
+  int uElem = vElem;
   float theta = vParam.x;
   float t = vParam.y;
   float fade = vortexFade(uActive);
@@ -375,10 +379,10 @@ void main() {
       vec3 sootSmoke = vec3(0.16, 0.11, 0.10);
       vec3 fireCol = mix(deepRed, hotOrange, smoothstep(0.15, 0.72, flameMask));
       fireCol = mix(fireCol, hotWhite, smoothstep(0.70, 0.98, flameMask) * (1.0 - t * 0.45));
-      fireCol = mix(fireCol, sootSmoke, smoothstep(0.66, 0.98, t) * (1.0 - flameMask * 0.7));
+      fireCol = mix(fireCol, sootSmoke, smoothstep(0.78, 1.0, t) * (1.0 - flameMask * 0.82));
       fireCol += hotWhite * fres * (0.45 + 0.45 * flameMask);
       color = fireCol;
-      float endFade = smoothstep(0.0, 0.04, t) * (1.0 - smoothstep(0.86, 1.0, t));
+      float endFade = smoothstep(0.0, 0.04, t) * (1.0 - smoothstep(0.90, 1.0, t));
       alpha = clamp((0.36 + 0.58 * flameMask + 0.20 * fres) * endFade * (gl_FrontFacing ? 1.0 : 0.62) * fade, 0.0, 0.94);
     } else if (uElem == 2) {
       // Electric Thunder Tornado: dark bruised storm funnel ripped with blinding plasma arcs!
@@ -459,13 +463,16 @@ void main() {
     // Roaring mesocyclone storm-cloud collar at top
     float cloudBand = bandWave(theta, t, 4.0, 6.0, 3.2, 2.2);
     float rimLit = smoothstep(0.18, 0.78, lit + 0.22 * vRipple);
-    vec3 anvilDark = (uElem == 1) ? vec3(0.12, 0.08, 0.08) : ((uElem == 2) ? vec3(0.07, 0.09, 0.20) : ((uElem == 3) ? vec3(0.45, 0.76, 0.95) : vec3(0.17, 0.20, 0.31)));
-    vec3 anvilLight = (uElem == 1) ? vec3(0.42, 0.22, 0.14) : ((uElem == 2) ? vec3(0.32, 0.42, 0.64) : ((uElem == 3) ? vec3(0.96, 0.99, 1.00) : vec3(0.74, 0.79, 0.89)));
+    vec3 anvilDark = (uElem == 1) ? vec3(0.18, 0.07, 0.04) : ((uElem == 2) ? vec3(0.07, 0.09, 0.20) : ((uElem == 3) ? vec3(0.45, 0.76, 0.95) : vec3(0.17, 0.20, 0.31)));
+    vec3 anvilLight = (uElem == 1) ? vec3(0.68, 0.24, 0.08) : ((uElem == 2) ? vec3(0.32, 0.42, 0.64) : ((uElem == 3) ? vec3(0.96, 0.99, 1.00) : vec3(0.74, 0.79, 0.89)));
     vec3 collarCol = mix(anvilDark, anvilLight, rimLit * 0.72 + cloudBand * 0.18);
     float underGlow = clamp(-N.y * 0.65 + 0.35, 0.0, 1.0);
     if (uElem == 1) {
-      // Dark volcanic smoke cloud lit roaring molten-orange from the flames below!
-      collarCol += vec3(1.00, 0.48, 0.08) * underGlow * (0.65 + 0.35 * cloudBand);
+      // Glowing open-eye ember collar lit by the roaring fire column punching through
+      float eyeGlow = smoothstep(0.44, 0.95, t);
+      float flameEdge = bandWave(theta, t, 6.0, 12.0, 14.0, 0.8);
+      collarCol = mix(collarCol, vec3(1.00, 0.46, 0.06), eyeGlow * 0.60 + underGlow * (0.55 + 0.35 * cloudBand));
+      collarCol += vec3(1.00, 0.90, 0.40) * eyeGlow * (0.48 + 0.42 * flameEdge);
     } else if (uElem == 2) {
       float flash = step(0.80, fract(sin(floor(uTime * 15.0) * 33.7 + floor(theta * 2.0) * 11.3) * 43758.5453));
       collarCol += vec3(0.45, 0.94, 1.00) * (underGlow * 0.42 + flash * 0.85);
@@ -474,8 +481,9 @@ void main() {
     }
     color = collarCol;
 
-    float collarFade = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.84, 1.0, t));
-    alpha = clamp((0.50 + 0.34 * cloudBand + 0.20 * fres) * collarFade * fade, 0.0, 0.88);
+    float collarFade = smoothstep(0.0, 0.22, t) * (1.0 - smoothstep(0.68, 1.0, t));
+    float elemAlpha = (uElem == 1) ? 0.68 : 1.0;
+    alpha = clamp((0.34 + 0.24 * cloudBand + 0.14 * fres) * collarFade * elemAlpha * fade, 0.0, 0.64);
   }
 
   fragColor = vec4(color, alpha);
@@ -491,21 +499,21 @@ layout(location = 0) in float aArc;   // 0..1 along ribbon length
 layout(location = 1) in float aSide;  // -1 or +1 across ribbon width
 layout(location = 2) in vec4 aSeed;   // (theta0, riseSpeed, radiusMult, phase)
 layout(location = 3) in vec2 aStyle;  // (arcSpanHeight, halfWidth)
+layout(location = 5) in vec4 aInstPosAct;
+layout(location = 6) in vec2 aInstTimeElem;
 
 uniform mat4 uVP;
-uniform vec3 uCenter;
-uniform float uTime;
-uniform float uActive;
-uniform int uElem;
 
 out float vArc;
 out float vSide;
 out float vLifeAlpha;
 out float vHue;
+flat out float vActive;
+flat out int vElem;
 
 ${FUNNEL_COMMON_GLSL}
 
-vec3 evalRibbonCenter(float arc) {
+vec3 evalRibbonCenter(float arc, vec3 uCenter, float uTime, float uActive) {
   float hScale = funnelHeightScale(uActive);
   float rScale = funnelRadiusScale(uActive);
   float headT = fract(aSeed.w + uTime * aSeed.y);
@@ -522,12 +530,16 @@ vec3 evalRibbonCenter(float arc) {
 }
 
 void main() {
+  vec3 uCenter = aInstPosAct.xyz;
+  float uActive = aInstPosAct.w;
+  float uTime = aInstTimeElem.x;
+  int uElem = int(aInstTimeElem.y + 0.5);
   float headT = fract(aSeed.w + uTime * aSeed.y);
   float t = headT - (1.0 - aArc) * aStyle.x;
 
-  vec3 pos = evalRibbonCenter(aArc);
-  vec3 posNext = evalRibbonCenter(min(1.0, aArc + 0.04));
-  vec3 posPrev = evalRibbonCenter(max(0.0, aArc - 0.04));
+  vec3 pos = evalRibbonCenter(aArc, uCenter, uTime, uActive);
+  vec3 posNext = evalRibbonCenter(min(1.0, aArc + 0.04), uCenter, uTime, uActive);
+  vec3 posPrev = evalRibbonCenter(max(0.0, aArc - 0.04), uCenter, uTime, uActive);
   vec3 tangent = normalize(posNext - posPrev + vec3(0.0001));
 
   // Ribbon normal faces radially outward from funnel centerline
@@ -541,7 +553,6 @@ void main() {
   float taper = sin(aArc * 3.14159265);
   float widthMul = (uElem == 1) ? 1.55 : ((uElem == 2) ? 0.78 : 1.0);
   float ribbonHalfW = aStyle.y * widthMul * taper * mix(0.55, 1.25, clamp(t, 0.0, 1.0)) * funnelRadiusScale(uActive);
-  // Jagged lightning zig-zag displacement on Stormnado ribbons & fluttering flame curl on Firenado ribbons!
   if (uElem == 2) {
     float snapT = floor(uTime * 22.0);
     float jag = fract(sin(floor(aArc * 12.0) * 73.1 + aSeed.x * 19.7 + snapT * 17.3) * 43758.5453) - 0.5;
@@ -551,12 +562,13 @@ void main() {
   }
   pos += widthDir * (aSide * ribbonHalfW);
 
-  // Fade cleanly outside [0, 1] vertical travel so wrapping is seamless
   float vertFade = smoothstep(-0.02, 0.12, t) * (1.0 - smoothstep(0.84, 1.02, t));
   vArc = aArc;
   vSide = aSide;
   vLifeAlpha = vertFade * taper;
   vHue = fract(aSeed.x * 0.1591549 + aSeed.w);
+  vActive = uActive;
+  vElem = uElem;
 
   gl_Position = uVP * vec4(pos, 1.0);
 }
@@ -570,14 +582,16 @@ in float vArc;
 in float vSide;
 in float vLifeAlpha;
 in float vHue;
+flat in float vActive;
+flat in int vElem;
 
-uniform float uActive;
-uniform int uElem;
 out vec4 fragColor;
 
 ${FUNNEL_COMMON_GLSL}
 
 void main() {
+  float uActive = vActive;
+  int uElem = vElem;
   float fade = vortexFade(uActive);
   float edge = 1.0 - abs(vSide);
   float coreGlow = smoothstep(0.0, 0.85, edge);
@@ -618,15 +632,15 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec3 aColor;
 layout(location = 3) in vec4 aSeed; // (theta0, riseSpeed, radiusMult, phase)
 layout(location = 4) in vec3 aSpin; // (rx, ry, rz)
+layout(location = 5) in vec4 aInstPosAct;
+layout(location = 6) in vec2 aInstTimeElem;
 
 uniform mat4 uVP;
-uniform vec3 uCenter;
-uniform float uTime;
-uniform float uActive;
 
 out vec3 vNormal;
 out vec3 vColor;
 out float vAlpha;
+flat out int vElem;
 
 ${FUNNEL_COMMON_GLSL}
 
@@ -641,6 +655,9 @@ mat3 rotXYZ(vec3 a) {
 }
 
 void main() {
+  vec3 uCenter = aInstPosAct.xyz;
+  float uActive = aInstPosAct.w;
+  float uTime = aInstTimeElem.x;
   float hScale = funnelHeightScale(uActive);
   float rScale = funnelRadiusScale(uActive);
   float t = fract(aSeed.w + uTime * aSeed.y);
@@ -660,6 +677,7 @@ void main() {
   vNormal = normalize(rot * aNormal);
   vColor = aColor;
   vAlpha = sizePop * vortexFade(uActive);
+  vElem = int(aInstTimeElem.y + 0.5);
   gl_Position = uVP * vec4(centerPos + worldOffset, 1.0);
 }
 `;
@@ -671,13 +689,14 @@ precision highp int;
 in vec3 vNormal;
 in vec3 vColor;
 in float vAlpha;
+flat in int vElem;
 
-uniform int uElem;
 out vec4 fragColor;
 
 ${FUNNEL_COMMON_GLSL}
 
 void main() {
+  int uElem = vElem;
   if (vAlpha <= 0.01) discard;
   vec3 N = normalize(vNormal);
   float ndl = max(dot(N, SUN_DIR), 0.0);
@@ -710,22 +729,26 @@ precision highp float;
 layout(location = 0) in vec2 aCorner; // (-1..1, -1..1)
 layout(location = 1) in vec4 aSeed;   // (theta0, riseSpeed, radiusMult, phase)
 layout(location = 2) in vec2 aSize;   // (baseSize, maxHeightFrac)
+layout(location = 5) in vec4 aInstPosAct;
+layout(location = 6) in vec2 aInstTimeElem;
 
 uniform mat4 uVP;
 uniform vec3 uCamRight;
 uniform vec3 uCamUp;
-uniform vec3 uCenter;
-uniform float uTime;
-uniform float uActive;
 
 out vec2 vUV;
 out float vAlpha;
 out float vRot;
 out float vHeightFrac;
+flat out float vTime;
+flat out int vElem;
 
 ${FUNNEL_COMMON_GLSL}
 
 void main() {
+  vec3 uCenter = aInstPosAct.xyz;
+  float uActive = aInstPosAct.w;
+  float uTime = aInstTimeElem.x;
   float hScale = funnelHeightScale(uActive);
   float rScale = funnelRadiusScale(uActive);
   float rawT = fract(aSeed.w + uTime * aSeed.y);
@@ -739,7 +762,6 @@ void main() {
   float grow = mix(0.65, 1.55, rawT);
   float sz = aSize.x * grow * rScale;
 
-  // Spin billboard in screen plane slightly for swirling dust look
   float rot = aSeed.x + uTime * (1.8 + 1.4 * aSeed.y);
   float cr = cos(rot), sr = sin(rot);
   vec2 rotated = vec2(aCorner.x * cr - aCorner.y * sr, aCorner.x * sr + aCorner.y * cr);
@@ -748,6 +770,8 @@ void main() {
   vUV = aCorner;
   vRot = rot;
   vHeightFrac = t;
+  vTime = uTime;
+  vElem = int(aInstTimeElem.y + 0.5);
   vAlpha = smoothstep(0.0, 0.16, rawT) * (1.0 - smoothstep(0.62, 1.0, rawT)) * vortexFade(uActive);
   gl_Position = uVP * vec4(pos, 1.0);
 }
@@ -761,12 +785,14 @@ in vec2 vUV;
 in float vAlpha;
 in float vRot;
 in float vHeightFrac;
+flat in float vTime;
+flat in int vElem;
 
-uniform float uTime;
-uniform int uElem;
 out vec4 fragColor;
 
 void main() {
+  float uTime = vTime;
+  int uElem = vElem;
   float d = length(vUV);
   if (d >= 1.0 || vAlpha <= 0.005) discard;
 
@@ -1076,8 +1102,9 @@ function makeIndexBuffer(gl, data) {
  * @returns {{ render: (vp: ArrayLike<number>, camRight: ArrayLike<number>, camUp: ArrayLike<number>, wx: number, wy: number, wz: number, activeRatio: number, timeSec: number) => void, dispose: () => void }}
  */
 export function createVortexVfx(gl) {
+  const noop = { render() {}, renderBatch() {}, warm() {}, dispose() {} };
   if (!gl || typeof gl.createProgram !== 'function') {
-    return { render() {}, dispose() {} };
+    return noop;
   }
 
   const buffers = [];
@@ -1094,18 +1121,39 @@ export function createVortexVfx(gl) {
     if (ribbonProg) gl.deleteProgram(ribbonProg);
     if (debrisProg) gl.deleteProgram(debrisProg);
     if (dustProg) gl.deleteProgram(dustProg);
-    return { render() {}, dispose() {} };
+    return noop;
   }
   programs.push(funnelProg, ribbonProg, debrisProg, dustProg);
 
-  // ── 1) Parametric Funnel VAO (reused for sheath, core, ground skirt, collar) ──
-  const grid = buildParametricGrid(40, 28);
+  // Shared per-tornado GPU instance buffer (up to 128 simultaneous tornadoes in 7 instanced draws!)
+  const MAX_INST = 128;
+  const INST_FLOATS = 6; // wx, wy, wz, active, time, elem
+  const INST_BYTES = INST_FLOATS * 4;
+  const instData = new Float32Array(MAX_INST * INST_FLOATS);
+  const instBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, instData.byteLength, gl.STREAM_DRAW);
+  buffers.push(instBuf);
+
+  function bindInstAttribs() {
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 4, gl.FLOAT, false, INST_BYTES, 0);
+    gl.vertexAttribDivisor(5, 1);
+    gl.enableVertexAttribArray(6);
+    gl.vertexAttribPointer(6, 2, gl.FLOAT, false, INST_BYTES, 16);
+    gl.vertexAttribDivisor(6, 1);
+  }
+
+  // ── 1) Parametric Funnel VAO (28x20 = 2x fewer verts, silky smooth volumetric swirl) ──
+  const grid = buildParametricGrid(28, 20);
   const funnelVao = gl.createVertexArray();
   gl.bindVertexArray(funnelVao);
   const fParamBuf = makeArrayBuffer(gl, grid.params);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   const fIdxBuf = makeIndexBuffer(gl, grid.indices);
+  bindInstAttribs();
   gl.bindVertexArray(null);
   vaos.push(funnelVao);
   buffers.push(fParamBuf, fIdxBuf);
@@ -1127,6 +1175,7 @@ export function createVortexVfx(gl) {
   gl.enableVertexAttribArray(3);
   gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 0, 0);
   const rIdxBuf = makeIndexBuffer(gl, ribbons.indices);
+  bindInstAttribs();
   gl.bindVertexArray(null);
   vaos.push(ribbonVao);
   buffers.push(rArcBuf, rSideBuf, rSeedBuf, rStyleBuf, rIdxBuf);
@@ -1150,6 +1199,7 @@ export function createVortexVfx(gl) {
   const dSpinBuf = makeArrayBuffer(gl, debris.spins);
   gl.enableVertexAttribArray(4);
   gl.vertexAttribPointer(4, 3, gl.FLOAT, false, 0, 0);
+  bindInstAttribs();
   gl.bindVertexArray(null);
   vaos.push(debrisVao);
   buffers.push(dPosBuf, dNormBuf, dColBuf, dSeedBuf, dSpinBuf);
@@ -1168,6 +1218,7 @@ export function createVortexVfx(gl) {
   gl.enableVertexAttribArray(2);
   gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
   const uIdxBuf = makeIndexBuffer(gl, dust.indices);
+  bindInstAttribs();
   gl.bindVertexArray(null);
   vaos.push(dustVao);
   buffers.push(uCornerBuf, uSeedBuf, uSizeBuf, uIdxBuf);
@@ -1175,36 +1226,20 @@ export function createVortexVfx(gl) {
   // Cache uniform locations
   const uFunnel = {
     vp: gl.getUniformLocation(funnelProg, 'uVP'),
-    center: gl.getUniformLocation(funnelProg, 'uCenter'),
     camRight: gl.getUniformLocation(funnelProg, 'uCamRight'),
     camUp: gl.getUniformLocation(funnelProg, 'uCamUp'),
-    time: gl.getUniformLocation(funnelProg, 'uTime'),
-    active: gl.getUniformLocation(funnelProg, 'uActive'),
     mode: gl.getUniformLocation(funnelProg, 'uMode'),
-    elem: gl.getUniformLocation(funnelProg, 'uElem'),
   };
   const uRibbon = {
     vp: gl.getUniformLocation(ribbonProg, 'uVP'),
-    center: gl.getUniformLocation(ribbonProg, 'uCenter'),
-    time: gl.getUniformLocation(ribbonProg, 'uTime'),
-    active: gl.getUniformLocation(ribbonProg, 'uActive'),
-    elem: gl.getUniformLocation(ribbonProg, 'uElem'),
   };
   const uDebris = {
     vp: gl.getUniformLocation(debrisProg, 'uVP'),
-    center: gl.getUniformLocation(debrisProg, 'uCenter'),
-    time: gl.getUniformLocation(debrisProg, 'uTime'),
-    active: gl.getUniformLocation(debrisProg, 'uActive'),
-    elem: gl.getUniformLocation(debrisProg, 'uElem'),
   };
   const uDust = {
     vp: gl.getUniformLocation(dustProg, 'uVP'),
     camRight: gl.getUniformLocation(dustProg, 'uCamRight'),
     camUp: gl.getUniformLocation(dustProg, 'uCamUp'),
-    center: gl.getUniformLocation(dustProg, 'uCenter'),
-    time: gl.getUniformLocation(dustProg, 'uTime'),
-    active: gl.getUniformLocation(dustProg, 'uActive'),
-    elem: gl.getUniformLocation(dustProg, 'uElem'),
   };
 
   const rightVec = new Float32Array(3);
@@ -1212,123 +1247,116 @@ export function createVortexVfx(gl) {
   const funnelIdxCount = grid.indices.length;
   let disposed = false;
 
-  function render(vp, camRight, camUp, wx, wy, wz, activeRatio, timeSec, elem = 0) {
-    if (disposed || !vp || vp.length < 16) return;
-    const active = clamp01(activeRatio);
-    if (active <= 0.001) return;
-    const elemInt = (elem | 0);
+  const singleScratch = [{ wx: 0, wy: 0, wz: 0, active: 0, time: 0, elem: 0 }];
 
-    const x = Number.isFinite(wx) ? wx : 0;
-    const y = Number.isFinite(wy) ? wy : 0;
-    const z = Number.isFinite(wz) ? wz : 0;
-    const t = Number.isFinite(timeSec) ? timeSec : 0;
+  // TRUE GPU-INSTANCED multi-tornado render: ALL active tornadoes (up to 128!)
+  // render in just 7 instanced draw calls & 4 program binds with ZERO GL stalls!
+  function renderBatch(vp, camRight, camUp, list, count) {
+    if (disposed || !vp || vp.length < 16 || !(count > 0)) return;
+    const n = count < MAX_INST ? count : MAX_INST;
 
     writeVec3(rightVec, camRight, 1, 0, 0);
     writeVec3(upVec, camUp, 0, 1, 0);
 
-    // Save caller GL state so integration never disturbs other render passes
-    const prevBlend = gl.getParameter(gl.BLEND);
-    const prevCull = gl.getParameter(gl.CULL_FACE);
-    const prevCullMode = gl.getParameter(gl.CULL_FACE_MODE);
-    const prevDepthTest = gl.getParameter(gl.DEPTH_TEST);
-    const prevDepthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
-    const prevBlendSrcRgb = gl.getParameter(gl.BLEND_SRC_RGB);
-    const prevBlendDstRgb = gl.getParameter(gl.BLEND_DST_RGB);
-    const prevBlendSrcA = gl.getParameter(gl.BLEND_SRC_ALPHA);
-    const prevBlendDstA = gl.getParameter(gl.BLEND_DST_ALPHA);
+    let hasAdditiveRibbon = false;
+    for (let i = 0; i < n; i++) {
+      const v = list[i];
+      const o = i * INST_FLOATS;
+      instData[o]     = v.wx;
+      instData[o + 1] = v.wy;
+      instData[o + 2] = v.wz;
+      instData[o + 3] = v.active;
+      instData[o + 4] = v.time;
+      instData[o + 5] = v.elem;
+      if (v.elem === 1 || v.elem === 2) hasAdditiveRibbon = true;
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, instData, 0, n * INST_FLOATS);
 
     gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
 
-    // 1) Solid 3D tumbling debris chunks (depth-writing enabled for crisp volume)
+    // 1) Solid 3D tumbling debris chunks for all tornadoes in 1 instanced draw
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.BACK);
     gl.useProgram(debrisProg);
     gl.uniformMatrix4fv(uDebris.vp, false, vp);
-    gl.uniform3f(uDebris.center, x, y, z);
-    gl.uniform1f(uDebris.time, t);
-    gl.uniform1f(uDebris.active, active);
-    gl.uniform1i(uDebris.elem, elemInt);
     gl.bindVertexArray(debrisVao);
-    gl.drawArrays(gl.TRIANGLES, 0, debris.vertexCount);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, debris.vertexCount, n);
 
-    // 2) Translucent swirling layers (back-to-front ordering with depthMask off)
+    // 2) Translucent swirling funnel layers for all tornadoes in 4 instanced draws
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
 
     gl.useProgram(funnelProg);
     gl.uniformMatrix4fv(uFunnel.vp, false, vp);
-    gl.uniform3f(uFunnel.center, x, y, z);
     gl.uniform3f(uFunnel.camRight, rightVec[0], rightVec[1], rightVec[2]);
     gl.uniform3f(uFunnel.camUp, upVec[0], upVec[1], upVec[2]);
-    gl.uniform1f(uFunnel.time, t);
-    gl.uniform1f(uFunnel.active, active);
-    gl.uniform1i(uFunnel.elem, elemInt);
     gl.bindVertexArray(funnelVao);
 
-    // Inner volumetric storm core (front faces)
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.BACK);
     gl.uniform1i(uFunnel.mode, 1);
-    gl.drawElements(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0);
+    gl.drawElementsInstanced(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0, n);
 
-    // Outer wind-streak sheath: back faces first, then front faces (zero alpha seams)
-    gl.cullFace(gl.FRONT);
     gl.uniform1i(uFunnel.mode, 0);
-    gl.drawElements(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0);
+    gl.drawElementsInstanced(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0, n);
 
-    gl.cullFace(gl.BACK);
-    gl.uniform1i(uFunnel.mode, 0);
-    gl.drawElements(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0);
-
-    // Ground suction dust skirt (double-sided for low & overhead cameras)
     gl.disable(gl.CULL_FACE);
     gl.uniform1i(uFunnel.mode, 2);
-    gl.drawElements(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0);
+    gl.drawElementsInstanced(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0, n);
 
-    // Mesocyclone storm anvil collar crowning the funnel top
     gl.uniform1i(uFunnel.mode, 3);
-    gl.drawElements(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0);
+    gl.drawElementsInstanced(gl.TRIANGLES, funnelIdxCount, gl.UNSIGNED_SHORT, 0, n);
 
-    // 3) 12 tapered curved 3D helical ribbons — ADDITIVE glow for Firenado flame whips & Stormnado lightning arcs!
-    if (elemInt === 1 || elemInt === 2) {
+    // 3) 12 tapered curved 3D helical ribbons for all tornadoes in 1 instanced draw
+    if (hasAdditiveRibbon) {
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     }
     gl.useProgram(ribbonProg);
     gl.uniformMatrix4fv(uRibbon.vp, false, vp);
-    gl.uniform3f(uRibbon.center, x, y, z);
-    gl.uniform1f(uRibbon.time, t);
-    gl.uniform1f(uRibbon.active, active);
-    gl.uniform1i(uRibbon.elem, elemInt);
     gl.bindVertexArray(ribbonVao);
-    gl.drawElements(gl.TRIANGLES, ribbons.indexCount, gl.UNSIGNED_SHORT, 0);
+    gl.drawElementsInstanced(gl.TRIANGLES, ribbons.indexCount, gl.UNSIGNED_SHORT, 0, n);
 
-    // 4) 8 camera-facing swirling flame/plasma/snow/dust billboards
-    if (elemInt === 1 || elemInt === 2) {
+    // 4) 8 camera-facing swirling billboards for all tornadoes in 1 instanced draw
+    if (hasAdditiveRibbon) {
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     }
     gl.useProgram(dustProg);
     gl.uniformMatrix4fv(uDust.vp, false, vp);
     gl.uniform3f(uDust.camRight, rightVec[0], rightVec[1], rightVec[2]);
     gl.uniform3f(uDust.camUp, upVec[0], upVec[1], upVec[2]);
-    gl.uniform3f(uDust.center, x, y, z);
-    gl.uniform1f(uDust.time, t);
-    gl.uniform1f(uDust.active, active);
-    gl.uniform1i(uDust.elem, elemInt);
     gl.bindVertexArray(dustVao);
-    gl.drawElements(gl.TRIANGLES, dust.indexCount, gl.UNSIGNED_SHORT, 0);
+    gl.drawElementsInstanced(gl.TRIANGLES, dust.indexCount, gl.UNSIGNED_SHORT, 0, n);
 
     gl.bindVertexArray(null);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+  }
 
-    // Restore caller GL state
-    if (prevBlend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
-    gl.blendFuncSeparate(prevBlendSrcRgb, prevBlendDstRgb, prevBlendSrcA, prevBlendDstA);
-    if (prevCull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
-    gl.cullFace(prevCullMode);
-    if (prevDepthTest) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(prevDepthMask);
+  function render(vp, camRight, camUp, wx, wy, wz, activeRatio, timeSec, elem = 0) {
+    const active = clamp01(activeRatio);
+    if (active <= 0.001) return;
+    const s = singleScratch[0];
+    s.wx = Number.isFinite(wx) ? wx : 0;
+    s.wy = Number.isFinite(wy) ? wy : 0;
+    s.wz = Number.isFinite(wz) ? wz : 0;
+    s.active = active;
+    s.time = Number.isFinite(timeSec) ? timeSec : 0;
+    s.elem = elem | 0;
+    renderBatch(vp, camRight, camUp, singleScratch, 1);
+  }
+
+  function warm(vp, camRight, camUp) {
+    const s = singleScratch[0];
+    s.wx = 0; s.wy = 10; s.wz = 0; s.active = 1; s.time = 0.5; s.elem = 0;
+    renderBatch(vp, camRight, camUp, singleScratch, 1);
   }
 
   function dispose() {
@@ -1339,5 +1367,5 @@ export function createVortexVfx(gl) {
     for (const p of programs) gl.deleteProgram(p);
   }
 
-  return { render, dispose };
+  return { render, renderBatch, warm, dispose };
 }

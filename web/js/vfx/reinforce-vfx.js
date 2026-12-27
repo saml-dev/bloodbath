@@ -15,13 +15,14 @@ const KINGDOM_COLORS = [
 
 const MAX_EFFECTS = 64;
 const BEAM_HEIGHT = 38.0;
-const IMPACT_TIME = 0.30;      // Seconds until beam/banner slam into hillside
-const BEAM_FADE_END = 1.65;    // Beam finishes narrowing & fading
-const PLANT_DURATION = 8.0;    // Firmly planted duration after impact
-const SINK_DURATION = 0.85;    // Smooth sink into hillside
+const IMPACT_TIME = 0.24;      // Seconds until tropical pillar lands
+const BEAM_FADE_END = 2.6;     // Pillar fades smoothly after warm bonfire pulse
+const PLANT_DURATION = 5.0;    // Festive spark & bonfire ring duration
+const SINK_DURATION = 0.85;    // Smooth fade-out tail
 const TOTAL_DURATION = IMPACT_TIME + PLANT_DURATION + SINK_DURATION;
-const PUFFS_PER_EFFECT = 14;
-const BANNER_BASE_SCALE = 1.28;
+const SPARKS_PER_EFFECT = 20;
+const OVERLAP_MIN_DIST_SQ = 10.24; // ~3.2 world units min spacing for overlapping bursts
+const OVERLAP_COOLDOWN = 0.55;
 
 // ---------------------------------------------------------------------------
 // Shader compilation helpers
@@ -220,8 +221,8 @@ void main() {
   float shimmer = 0.85 + 0.15 * sin(vHeightFrac * 22.0 - uTime * 16.0);
 
   float energy = (topFade * streakA * streakB + baseFlare) * shimmer * uAlpha;
-  vec3 col = mix(uColor, vec3(1.0, 0.98, 0.92), clamp(baseFlare * 0.75 + 0.18, 0.0, 1.0));
-  outColor = vec4(col * energy, energy);
+  vec3 col = mix(uColor, vec3(1.0, 0.92, 0.68), clamp(baseFlare * 0.38 + 0.08, 0.0, 0.45));
+  outColor = vec4(col, clamp(energy, 0.0, 0.52));
 }
 `;
 
@@ -268,9 +269,9 @@ void main() {
   // Crisp bright outer leading edge, smooth trailing fade
   float edge = smoothstep(0.0, 0.55, vRadial) * (1.0 - smoothstep(0.86, 1.0, vRadial));
   float hot = smoothstep(0.60, 0.88, vRadial) * (1.0 - smoothstep(0.90, 1.0, vRadial));
-  vec3 col = mix(uColor, vec3(1.0, 0.98, 0.90), hot * 0.7);
-  float a = edge * uAlpha;
-  outColor = vec4(col * a, a);
+  vec3 col = mix(uColor, vec3(1.0, 0.86, 0.55), hot * 0.45);
+  float a = edge * clamp(uAlpha, 0.0, 0.72);
+  outColor = vec4(col, a);
 }
 `;
 
@@ -310,12 +311,11 @@ out vec4 outColor;
 void main() {
   float d = length(vUv);
   if (d > 1.0) discard;
-  // Slightly crisp stylized puff silhouette
-  float mask = smoothstep(1.0, 0.62, d);
-  // Top-left warm sunlit shading inside the puff
-  float lit = clamp(0.68 + 0.34 * (vUv.y * 0.85 + vUv.x * 0.35), 0.55, 1.10);
-  vec3 col = uColor * lit;
-  outColor = vec4(col, mask * uAlpha);
+  // Soft glowing golden/neon tropical spark mote with crisp core
+  float core = exp(-d * d * 5.2);
+  float halo = exp(-d * d * 1.9) * 0.42;
+  vec3 col = mix(uColor, vec3(1.0, 0.94, 0.72), core * 0.55);
+  outColor = vec4(col, clamp((core + halo) * uAlpha, 0.0, 0.68));
 }
 `;
 
@@ -389,7 +389,7 @@ function easeInQuad(t) {
 // ---------------------------------------------------------------------------
 // Public Factory
 // ---------------------------------------------------------------------------
-export function createReinforceVfx(gl, bannerGeom) {
+export function createReinforceVfx(gl, _bannerGeom) {
   if (!gl) {
     return {
       trigger() {},
@@ -398,25 +398,12 @@ export function createReinforceVfx(gl, bannerGeom) {
     };
   }
 
-  // Compile programs
-  const bannerProg = createProgram(gl, BANNER_VS, BANNER_FS);
+  // Compile programs (war banner mesh retired; signature kept for caller compatibility)
   const beamProg = createProgram(gl, BEAM_VS, BEAM_FS);
   const ringProg = createProgram(gl, RING_VS, RING_FS);
   const dustProg = createProgram(gl, DUST_VS, DUST_FS);
 
   // Cache uniform locations
-  const uBanner = {
-    vp: gl.getUniformLocation(bannerProg, 'uVP'),
-    origin: gl.getUniformLocation(bannerProg, 'uOrigin'),
-    kingdomColor: gl.getUniformLocation(bannerProg, 'uKingdomColor'),
-    time: gl.getUniformLocation(bannerProg, 'uTime'),
-    scaleY: gl.getUniformLocation(bannerProg, 'uScaleY'),
-    scaleXZ: gl.getUniformLocation(bannerProg, 'uScaleXZ'),
-    yaw: gl.getUniformLocation(bannerProg, 'uYaw'),
-    tilt: gl.getUniformLocation(bannerProg, 'uTilt'),
-    phase: gl.getUniformLocation(bannerProg, 'uPhase'),
-  };
-
   const uBeam = {
     vp: gl.getUniformLocation(beamProg, 'uVP'),
     basePos: gl.getUniformLocation(beamProg, 'uBasePos'),
@@ -448,48 +435,7 @@ export function createReinforceVfx(gl, bannerGeom) {
     alpha: gl.getUniformLocation(dustProg, 'uAlpha'),
   };
 
-  // Upload banner geometry VAO (defensive if bannerGeom missing)
-  let bannerVao = null;
-  let bannerVertexCount = 0;
-  if (
-    bannerGeom &&
-    bannerGeom.positions &&
-    bannerGeom.normals &&
-    bannerGeom.colors &&
-    bannerGeom.partIds &&
-    bannerGeom.vertexCount > 0
-  ) {
-    bannerVao = gl.createVertexArray();
-    bannerVertexCount = bannerGeom.vertexCount;
-    gl.bindVertexArray(bannerVao);
-
-    const posBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, bannerGeom.positions, gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-
-    const normBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, bannerGeom.normals, gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
-
-    const colBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, bannerGeom.colors, gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
-
-    const partBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, partBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, bannerGeom.partIds, gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 0, 0);
-
-    gl.bindVertexArray(null);
-  }
-
+  // Banner geometry deliberately skipped (replaced with tropical pillar + bonfire shockwave + sparks)
   // Upload cylinder VAO (beam)
   const cylData = buildCylinderData(18);
   const cylVertexCount = cylData.length / 3;
@@ -529,30 +475,54 @@ export function createReinforceVfx(gl, bannerGeom) {
   const effects = [];
   let triggerCounter = 0;
 
-  function createPuffs() {
-    const puffs = [];
-    for (let i = 0; i < PUFFS_PER_EFFECT; i++) {
-      const ang = (i / PUFFS_PER_EFFECT) * Math.PI * 2 + (Math.random() - 0.5) * 0.32;
-      const speed = 2.6 + Math.random() * 2.8;
-      puffs.push({
-        vx: Math.cos(ang) * speed,
-        vz: Math.sin(ang) * speed,
-        vy: 1.0 + Math.random() * 1.4,
-        life: 0.72 + Math.random() * 0.52,
-        baseSize: 0.42 + Math.random() * 0.36,
-        tintMix: Math.random() * 0.25,
-        x: 0,
-        y: 0,
-        z: 0,
+  const SPARK_PALETTE = [
+    [1.00, 0.78, 0.22], // warm golden spark
+    [1.00, 0.42, 0.16], // bonfire coral-amber
+    [0.18, 0.94, 0.88], // neon turquoise
+    [1.00, 0.28, 0.76], // electric tiki magenta
+    [0.72, 0.98, 0.26], // tropical lime glint
+  ];
+
+  function createSparks(kIdx) {
+    const sparks = [];
+    for (let i = 0; i < SPARKS_PER_EFFECT; i++) {
+      const ang = (i / SPARKS_PER_EFFECT) * Math.PI * 2 + (Math.random() - 0.5) * 0.45;
+      const radialSpeed = 0.8 + Math.random() * 2.1;
+      const col = i % 3 === 0 ? (KINGDOM_COLORS[kIdx] || SPARK_PALETTE[0]) : SPARK_PALETTE[i % SPARK_PALETTE.length];
+      sparks.push({
+        vx: Math.cos(ang) * radialSpeed,
+        vz: Math.sin(ang) * radialSpeed,
+        vy: 3.4 + Math.random() * 4.2,
+        swirl: (Math.random() - 0.5) * 3.8,
+        life: 1.05 + Math.random() * 0.95,
+        delay: (i / SPARKS_PER_EFFECT) * 1.4,
+        baseSize: 0.22 + Math.random() * 0.26,
+        col,
+        x: Math.cos(ang) * (0.35 + Math.random() * 0.45),
+        y: 0.2 + Math.random() * 0.4,
+        z: Math.sin(ang) * (0.35 + Math.random() * 0.45),
         age: 0,
       });
     }
-    return puffs;
+    return sparks;
   }
 
   function trigger(wx, wy, wz, kingdomIdx = 0) {
     if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) return;
     const kIdx = Math.max(0, Math.min(3, Math.floor(Number(kingdomIdx) || 0)));
+
+    // Prevent overlapping bursts at the same spot from stacking into solid whiteout!
+    let nearbyCount = 0;
+    for (let i = 0; i < effects.length; i++) {
+      const existing = effects[i];
+      const dx = existing.wx - wx;
+      const dz = existing.wz - wz;
+      if (dx * dx + dz * dz < OVERLAP_MIN_DIST_SQ) {
+        if (existing.age < OVERLAP_COOLDOWN) return;
+        nearbyCount++;
+        if (nearbyCount >= 2) return;
+      }
+    }
 
     // Keep pool bounded by recycling oldest effect
     if (effects.length >= MAX_EFFECTS) {
@@ -560,17 +530,15 @@ export function createReinforceVfx(gl, bannerGeom) {
     }
 
     triggerCounter++;
-    const yaw = -0.35 + (Math.random() - 0.5) * 0.9;
     effects.push({
       wx,
       wy,
       wz,
       kIdx,
       age: 0,
-      yaw,
       phase: triggerCounter * 1.91 + Math.random() * 2.0,
       impacted: false,
-      puffs: [],
+      sparks: [],
     });
   }
 
@@ -584,22 +552,25 @@ export function createReinforceVfx(gl, bannerGeom) {
 
       if (!e.impacted && e.age >= IMPACT_TIME) {
         e.impacted = true;
-        e.puffs = createPuffs();
+        e.sparks = createSparks(e.kIdx);
       }
 
-      if (e.impacted && e.puffs.length > 0) {
-        for (let j = 0; j < e.puffs.length; j++) {
-          const p = e.puffs[j];
+      if (e.impacted && e.sparks.length > 0) {
+        for (let j = 0; j < e.sparks.length; j++) {
+          const p = e.sparks[j];
+          if (e.age - IMPACT_TIME < p.delay) continue;
           p.age += safeDt;
           if (p.age <= p.life) {
-            const drag = Math.exp(-safeDt * 2.6);
+            const drag = Math.exp(-safeDt * 0.9);
+            const swirlCos = Math.cos(p.swirl * safeDt);
+            const swirlSin = Math.sin(p.swirl * safeDt);
+            const nvx = p.vx * swirlCos - p.vz * swirlSin;
+            const nvz = p.vx * swirlSin + p.vz * swirlCos;
+            p.vx = nvx * drag;
+            p.vz = nvz * drag;
             p.x += p.vx * safeDt;
             p.z += p.vz * safeDt;
             p.y += p.vy * safeDt;
-            p.vx *= drag;
-            p.vz *= drag;
-            p.vy = (p.vy - 1.8 * safeDt) * Math.exp(-safeDt * 1.1);
-            if (p.y < 0.08) p.y = 0.08;
           }
         }
       }
@@ -615,68 +586,8 @@ export function createReinforceVfx(gl, bannerGeom) {
     const tNow = Number.isFinite(timeSec) ? timeSec : 0;
 
     // -----------------------------------------------------------------
-    // Pass 1: Planted 3D War Banners (opaque lit pass)
-    // -----------------------------------------------------------------
-    if (bannerVao && bannerVertexCount > 0) {
-      gl.useProgram(bannerProg);
-      gl.bindVertexArray(bannerVao);
-      gl.uniformMatrix4fv(uBanner.vp, false, vp);
-      gl.uniform1f(uBanner.time, tNow);
-
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthMask(true);
-      gl.disable(gl.BLEND);
-      gl.enable(gl.CULL_FACE);
-      gl.cullFace(gl.BACK);
-
-      for (let i = 0; i < effects.length; i++) {
-        const e = effects[i];
-        const kc = KINGDOM_COLORS[e.kIdx] || KINGDOM_COLORS[0];
-
-        let oy = e.wy;
-        let scaleY = BANNER_BASE_SCALE;
-        let scaleXZ = BANNER_BASE_SCALE;
-        let tilt = 0.0;
-
-        if (e.age < IMPACT_TIME) {
-          // Banner plummets inside the sky-beam
-          const p = easeInQuad(e.age / IMPACT_TIME);
-          oy = e.wy + (1.0 - p) * 18.0;
-          scaleY = BANNER_BASE_SCALE * (1.0 + (1.0 - p) * 0.25);
-          scaleXZ = BANNER_BASE_SCALE * (0.90 + p * 0.10);
-        } else if (e.age < IMPACT_TIME + 0.36) {
-          // Satisfying impact squash & damped wobble
-          const tImp = (e.age - IMPACT_TIME) / 0.36;
-          const damp = Math.exp(-tImp * 6.5);
-          const osc = Math.sin(tImp * Math.PI * 3.0) * damp;
-          scaleY = BANNER_BASE_SCALE * (1.0 - 0.18 * osc);
-          scaleXZ = BANNER_BASE_SCALE * (1.0 + 0.14 * osc);
-          tilt = Math.sin(tImp * Math.PI * 4.0) * 0.12 * damp;
-          oy = e.wy - 0.06 * Math.max(0, osc);
-        } else if (e.age > IMPACT_TIME + PLANT_DURATION) {
-          // Smoothly sink firmly back down into the hillside
-          const tSink = (e.age - (IMPACT_TIME + PLANT_DURATION)) / SINK_DURATION;
-          const s = easeInQuad(tSink);
-          oy = e.wy - s * 4.35;
-          const shrink = 1.0 - Math.max(0, (tSink - 0.55) / 0.45) * 0.25;
-          scaleY = BANNER_BASE_SCALE * shrink;
-          scaleXZ = BANNER_BASE_SCALE * shrink;
-        }
-
-        gl.uniform3f(uBanner.origin, e.wx, oy, e.wz);
-        gl.uniform3f(uBanner.kingdomColor, kc[0], kc[1], kc[2]);
-        gl.uniform1f(uBanner.scaleY, scaleY);
-        gl.uniform1f(uBanner.scaleXZ, scaleXZ);
-        gl.uniform1f(uBanner.yaw, e.yaw);
-        gl.uniform1f(uBanner.tilt, tilt);
-        gl.uniform1f(uBanner.phase, e.phase);
-
-        gl.drawArrays(gl.TRIANGLES, 0, bannerVertexCount);
-      }
-    }
-
-    // -----------------------------------------------------------------
-    // Pass 2: Additive Translucent Sky-Beams & Shockwave Landing Rings
+    // Festive Tropical Light Pillars, Bonfire Shockwaves & Rising Sparks
+    // (War banner mesh intentionally omitted; alpha capped to prevent whiteout)
     // -----------------------------------------------------------------
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(false);
@@ -684,7 +595,7 @@ export function createReinforceVfx(gl, bannerGeom) {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
     gl.disable(gl.CULL_FACE);
 
-    // 2a. Descending Sky-Beams (outer soft sheath + bright inner core)
+    // 1. Tropical Light Pillars (outer soft aura + controlled inner core)
     gl.useProgram(beamProg);
     gl.bindVertexArray(cylVao);
     gl.uniformMatrix4fv(uBeam.vp, false, vp);
@@ -697,49 +608,54 @@ export function createReinforceVfx(gl, bannerGeom) {
       const kc = KINGDOM_COLORS[e.kIdx] || KINGDOM_COLORS[0];
       let baseY = e.wy;
       let height = BEAM_HEIGHT;
-      let radius = 1.35;
+      let radius = 1.25;
       let alpha = 0.0;
 
       if (e.age < IMPACT_TIME) {
         const p = easeInQuad(e.age / IMPACT_TIME);
-        baseY = e.wy + (1.0 - p) * BEAM_HEIGHT;
+        baseY = e.wy + (1.0 - p) * (BEAM_HEIGHT * 0.65);
         height = BEAM_HEIGHT;
-        radius = 0.85 + p * 0.45;
-        alpha = 0.25 + p * 0.65;
+        radius = 0.85 + p * 0.42;
+        alpha = 0.22 + p * 0.56;
       } else {
         const pFade = clamp01((e.age - IMPACT_TIME) / (BEAM_FADE_END - IMPACT_TIME));
-        const flash = Math.exp(-pFade * 5.2);
+        const flash = Math.exp(-pFade * 6.0);
         baseY = e.wy;
         height = BEAM_HEIGHT;
-        radius = (1.30 + flash * 1.15) * (1.0 - pFade * 0.58);
-        alpha = (1.0 - easeOutCubic(pFade)) * 0.88 + flash * 0.35;
+        radius = (1.22 + flash * 0.85) * (1.0 - pFade * 0.45);
+        alpha = clamp01((1.0 - easeOutCubic(pFade)) * 0.78 + flash * 0.22);
       }
 
       if (alpha <= 0.005) continue;
 
-      // Outer colored aura column
+      // Blend kingdom color toward warm tropical amber-gold
+      const pr = kc[0] * 0.62 + 0.38;
+      const pg = kc[1] * 0.62 + 0.28;
+      const pb = kc[2] * 0.62 + 0.14;
+
+      // Outer colored aura column (capped at alpha * 0.38)
       gl.uniform3f(uBeam.basePos, e.wx, baseY, e.wz);
       gl.uniform1f(uBeam.radius, radius);
       gl.uniform1f(uBeam.height, height);
-      gl.uniform3f(uBeam.color, kc[0], kc[1], kc[2]);
-      gl.uniform1f(uBeam.alpha, alpha * 0.58);
+      gl.uniform3f(uBeam.color, pr, pg, pb);
+      gl.uniform1f(uBeam.alpha, alpha * 0.38);
       gl.uniform1f(uBeam.phase, e.phase);
       gl.drawArrays(gl.TRIANGLES, 0, cylVertexCount);
 
-      // Inner blazing core column
+      // Inner warm glowing core column (capped at alpha * 0.45)
       gl.uniform1f(uBeam.radius, radius * 0.42);
       gl.uniform3f(
         uBeam.color,
-        kc[0] * 0.45 + 0.55,
-        kc[1] * 0.45 + 0.55,
-        kc[2] * 0.45 + 0.55
+        Math.min(1.0, pr * 0.72 + 0.28),
+        Math.min(1.0, pg * 0.72 + 0.22),
+        Math.min(1.0, pb * 0.72 + 0.12)
       );
-      gl.uniform1f(uBeam.alpha, alpha * 0.72);
+      gl.uniform1f(uBeam.alpha, alpha * 0.45);
       gl.uniform1f(uBeam.phase, e.phase + 2.3);
       gl.drawArrays(gl.TRIANGLES, 0, cylVertexCount);
     }
 
-    // 2b. Expanding 3D Shockwave Landing Rings
+    // 2. Pulsing Warm Bonfire Ground Shockwave Rings
     gl.useProgram(ringProg);
     gl.bindVertexArray(ringVao);
     gl.uniformMatrix4fv(uRing.vp, false, vp);
@@ -751,60 +667,56 @@ export function createReinforceVfx(gl, bannerGeom) {
       const kc = KINGDOM_COLORS[e.kIdx] || KINGDOM_COLORS[0];
       const tImp = e.age - IMPACT_TIME;
 
-      // Primary shockwave ring
+      // Primary warm shockwave ring
       if (tImp >= 0 && tImp < 1.15) {
         const p = easeOutCubic(tImp / 1.15);
-        const outerR = 0.55 + p * 5.6;
-        const width = (0.78 - p * 0.38);
+        const outerR = 0.55 + p * 5.2;
+        const width = (0.72 - p * 0.34);
         const innerR = Math.max(0.05, outerR - width);
-        const alpha = (1.0 - p) * 0.92;
+        const alpha = (1.0 - p) * 0.58;
 
         gl.uniform3f(uRing.center, e.wx, e.wy, e.wz);
         gl.uniform1f(uRing.innerR, innerR);
         gl.uniform1f(uRing.outerR, outerR);
         gl.uniform1f(uRing.heightOffset, 0.14);
-        gl.uniform3f(uRing.color, kc[0], kc[1], kc[2]);
+        gl.uniform3f(uRing.color, Math.min(1.0, kc[0] * 0.55 + 0.45), kc[1] * 0.55 + 0.30, kc[2] * 0.55 + 0.08);
         gl.uniform1f(uRing.alpha, alpha);
         gl.drawArrays(gl.TRIANGLES, 0, ringVertexCount);
       }
 
-      // Secondary trailing echo ring
-      const tEcho = tImp - 0.14;
-      if (tEcho >= 0 && tEcho < 1.05) {
-        const p = easeOutCubic(tEcho / 1.05);
-        const outerR = 0.35 + p * 4.3;
-        const width = (0.58 - p * 0.30);
-        const innerR = Math.max(0.05, outerR - width);
-        const alpha = (1.0 - p) * 0.68;
+      // Rhythmic pulsing warm bonfire ring during the tropical party
+      if (tImp >= 0 && tImp < PLANT_DURATION) {
+        const lifeFade = 1.0 - smoothstep01(PLANT_DURATION - 1.2, PLANT_DURATION, tImp);
+        const pulsePhase = (tImp * 1.15 + e.phase) % 1.0;
+        const outerR = 1.0 + pulsePhase * 3.1;
+        const innerR = Math.max(0.15, outerR - (0.55 - pulsePhase * 0.28));
+        const pulseAlpha = Math.sin(pulsePhase * Math.PI) * 0.36 * lifeFade;
 
         gl.uniform3f(uRing.center, e.wx, e.wy, e.wz);
         gl.uniform1f(uRing.innerR, innerR);
         gl.uniform1f(uRing.outerR, outerR);
-        gl.uniform1f(uRing.heightOffset, 0.18);
-        gl.uniform3f(uRing.color, kc[0] * 0.65 + 0.35, kc[1] * 0.65 + 0.35, kc[2] * 0.65 + 0.35);
-        gl.uniform1f(uRing.alpha, alpha);
+        gl.uniform1f(uRing.heightOffset, 0.12);
+        gl.uniform3f(uRing.color, 1.0, 0.56, 0.14);
+        gl.uniform1f(uRing.alpha, pulseAlpha);
         gl.drawArrays(gl.TRIANGLES, 0, ringVertexCount);
       }
 
-      // Ground impact glow disc
-      if (tImp >= 0 && tImp < 1.25) {
-        const p = clamp01(tImp / 1.25);
-        const alpha = (1.0 - p) * (1.0 - p) * 0.65;
+      // Subtle warm ground bonfire glow disc
+      if (tImp >= 0 && tImp < 2.2) {
+        const p = clamp01(tImp / 2.2);
+        const alpha = (1.0 - p) * (1.0 - p) * 0.32;
         gl.uniform3f(uRing.center, e.wx, e.wy, e.wz);
         gl.uniform1f(uRing.innerR, 0.0);
-        gl.uniform1f(uRing.outerR, 2.2 - p * 0.4);
+        gl.uniform1f(uRing.outerR, 2.0 - p * 0.35);
         gl.uniform1f(uRing.heightOffset, 0.10);
-        gl.uniform3f(uRing.color, kc[0] * 0.6 + 0.4, kc[1] * 0.6 + 0.4, kc[2] * 0.6 + 0.4);
+        gl.uniform3f(uRing.color, 1.0, 0.52, 0.12);
         gl.uniform1f(uRing.alpha, alpha);
         gl.drawArrays(gl.TRIANGLES, 0, ringVertexCount);
       }
     }
 
-    // -----------------------------------------------------------------
-    // Pass 3: Radial Landing Dust Puffs (alpha-blended billboards)
-    // -----------------------------------------------------------------
+    // 3. Rising Golden & Neon Tropical Sparks (additive billboards, capped alpha)
     if (camRight && camUp) {
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(dustProg);
       gl.bindVertexArray(quadVao);
       gl.uniformMatrix4fv(uDust.vp, false, vp);
@@ -813,28 +725,21 @@ export function createReinforceVfx(gl, bannerGeom) {
 
       for (let i = 0; i < effects.length; i++) {
         const e = effects[i];
-        if (!e.impacted || e.puffs.length === 0) continue;
+        if (!e.impacted || e.sparks.length === 0) continue;
 
-        const kc = KINGDOM_COLORS[e.kIdx] || KINGDOM_COLORS[0];
-        for (let j = 0; j < e.puffs.length; j++) {
-          const p = e.puffs[j];
-          if (p.age >= p.life) continue;
+        for (let j = 0; j < e.sparks.length; j++) {
+          const p = e.sparks[j];
+          if (p.age <= 0 || p.age >= p.life) continue;
           const frac = p.age / p.life;
-          const popIn = clamp01(frac / 0.18);
-          const fadeOut = 1.0 - easeInQuad(Math.max(0, (frac - 0.25) / 0.75));
-          const size = p.baseSize * (0.65 + easeOutCubic(frac) * 1.15) * (1.0 - frac * 0.2);
-          const alpha = popIn * fadeOut * 0.72;
+          const popIn = clamp01(frac / 0.15);
+          const fadeOut = 1.0 - easeInQuad(Math.max(0, (frac - 0.35) / 0.65));
+          const size = p.baseSize * (0.7 + 0.55 * (1.0 - frac * 0.45));
+          const alpha = popIn * fadeOut * 0.55;
           if (alpha <= 0.01) continue;
 
-          // Warm sunlit dust subtly tinted with kingdom glow at impact
-          const tCol = p.tintMix * (1.0 - frac);
-          const cr = 0.90 * (1.0 - tCol) + kc[0] * tCol;
-          const cg = 0.86 * (1.0 - tCol) + kc[1] * tCol;
-          const cb = 0.76 * (1.0 - tCol) + kc[2] * tCol;
-
-          gl.uniform3f(uDust.center, e.wx + p.x, e.wy + 0.18 + p.y, e.wz + p.z);
+          gl.uniform3f(uDust.center, e.wx + p.x, e.wy + p.y, e.wz + p.z);
           gl.uniform1f(uDust.size, size);
-          gl.uniform3f(uDust.color, cr, cg, cb);
+          gl.uniform3f(uDust.color, p.col[0], p.col[1], p.col[2]);
           gl.uniform1f(uDust.alpha, alpha);
           gl.drawArrays(gl.TRIANGLES, 0, 6);
         }
@@ -847,6 +752,11 @@ export function createReinforceVfx(gl, bannerGeom) {
     gl.disable(gl.BLEND);
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.BACK);
+  }
+
+  function smoothstep01(e0, e1, x) {
+    const t = clamp01((x - e0) / (e1 - e0));
+    return t * t * (3 - 2 * t);
   }
 
   return {

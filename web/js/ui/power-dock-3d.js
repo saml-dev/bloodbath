@@ -201,6 +201,38 @@ const ICONS = {
       <circle cx="30.8" cy="11.2" r="1.2" fill="#fb923c" stroke="#1e293b" stroke-width="0.9"/>
     </svg>
   `,
+  blackhole: `
+    <svg viewBox="0 0 40 40" aria-hidden="true" class="pd3d-svg">
+      <defs>
+        <linearGradient id="pd3d-disk" x1="0" y1="0" x2="1" y2=".5">
+          <stop stop-color="#6336ed"/><stop offset=".38" stop-color="#df9bff"/>
+          <stop offset=".62" stop-color="#fff4e6"/><stop offset="1" stop-color="#fa2055"/>
+        </linearGradient>
+      </defs>
+      <g transform="rotate(-23 20 20)" stroke="#1e1738" stroke-linejoin="round">
+        <ellipse cx="20" cy="20" rx="18" ry="6" stroke-width="2" fill="#812bf0"/>
+        <circle cx="20" cy="20" r="12" stroke-width="2" fill="url(#pd3d-disk)"/>
+        <circle cx="20" cy="20" r="9" fill="#0e0927" stroke="#5d21b6" stroke-width="1.4"/>
+        <path d="M2 20Q4 30 20 29T38 20Q34 23 20 23T2 20Z" fill="url(#pd3d-disk)" stroke-width="1.7"/>
+        <path d="M12 17Q16 8 24 12M7 24Q16 28 27 25" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
+      </g>
+      <path d="m33 5 1.2 2.8L37 9l-2.8 1.2L33 13l-1.2-2.8L29 9l2.8-1.2Z" fill="#fff4ff" stroke="#521e91" stroke-width="1.2"/>
+    </svg>
+  `,
+  deathray: `
+    <svg viewBox="0 0 40 40" aria-hidden="true" class="pd3d-svg">
+      <defs>
+        <linearGradient id="pd3d-ray" x1=".5" y1="0" x2=".5" y2="1">
+          <stop stop-color="#e80e68"/><stop offset=".62" stop-color="#ff3648"/><stop offset="1" stop-color="#ffb817"/>
+        </linearGradient>
+      </defs>
+      <ellipse cx="18" cy="31" rx="14.8" ry="4.6" fill="#fe5245" stroke="#30142d" stroke-width="2"/>
+      <path d="M20 4h10l-9 20 11-7-6 9 10 1-15 5H9L4 20l9 5Z" fill="url(#pd3d-ray)" stroke="#30142d" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M22 5h5l-9 23 8-3-8 6-7-2 4-1Z" fill="#fff7bb"/>
+      <path d="M16 30 24 6" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+      <path d="m10 15 1.5 4M34 11l-3 3M12 6l2 3" stroke="#be123c" stroke-width="2.2" stroke-linecap="round"/>
+    </svg>
+  `,
   party: `
     <svg viewBox="0 0 40 40" aria-hidden="true" class="pd3d-svg">
       <defs>
@@ -304,6 +336,16 @@ export const POWER_SPECS = Object.freeze([
     accentGlow: 'rgba(239, 68, 68, 0.54)',
     teamColored: false,
     iconSvg: ICONS.firestorm,
+  }),
+  Object.freeze({
+    id: 9, key: '7', slug: 'blackhole', label: 'Void', shortLabel: 'Void',
+    accent: '#823ce0', accentLight: '#d8afff', accentDark: '#42147d',
+    accentGlow: 'rgba(131, 54, 245, 0.56)', teamColored: false, iconSvg: ICONS.blackhole,
+  }),
+  Object.freeze({
+    id: 10, key: '8', slug: 'deathray', label: 'Beam', shortLabel: 'Beam',
+    accent: '#f51c5b', accentLight: '#ffa7bd', accentDark: '#ae0b38',
+    accentGlow: 'rgba(247, 23, 85, 0.52)', teamColored: false, iconSvg: ICONS.deathray,
   }),
 ]);
 
@@ -641,13 +683,13 @@ function injectStyles() {
       }
     }
 
-    @media (max-width: 539px) {
+    @media (max-width: 560px) {
       .pd3d-dock {
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         align-items: stretch;
-        width: 100%;
-        gap: 6px;
+        width: min(100%, 392px);
+        gap: 9px 6px;
         padding: 7px 7px 9px;
         border-radius: 20px;
       }
@@ -689,6 +731,15 @@ function injectStyles() {
 
       .pd3d-btn:hover {
         transform: none;
+      }
+
+      .pd3d-btn.is-pulsing,
+      .pd3d-btn:not(.is-active).is-pulsing {
+        animation: pd3d-press 320ms ease-out;
+      }
+      @keyframes pd3d-press {
+        0% { transform: translateY(2px) scale(.94); }
+        45% { transform: translateY(-3px) scale(1.04); }
       }
     }
 
@@ -826,22 +877,39 @@ export function createPowerDock3D(containerEl, { onSelectPower } = {}) {
     return activePower;
   }
 
+  const pulseAnimations = new Map();
+  const reducedMotionQuery = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
   function pulseButton(powerId) {
+    if (reducedMotionQuery?.matches) return;
     const id = normalizePowerId(powerId);
     const btn = buttons.get(id);
     if (!btn) return;
+    // Additive WAAPI spring composes cleanly atop .is-active / :hover transforms
+    // across all breakpoints with ZERO synchronous layout reflow and ZERO end-snap!
+    if (typeof btn.animate === 'function') {
+      const prev = pulseAnimations.get(id);
+      if (prev) prev.cancel();
+      const anim = btn.animate(
+        [
+          { transform: 'translateY(4px) scale(0.90)' },
+          { transform: 'translateY(-4px) scale(1.07)', offset: 0.45 },
+          { transform: 'translateY(0) scale(1)' },
+        ],
+        { duration: 340, easing: 'cubic-bezier(0.22, 1.6, 0.36, 1)', composite: 'add' },
+      );
+      pulseAnimations.set(id, anim);
+      return;
+    }
     btn.classList.remove('is-pulsing');
-    // Force reflow so rapid casts restart the spring animation cleanly.
-    void btn.offsetWidth;
-    btn.classList.add('is-pulsing');
-    window.setTimeout(() => {
-      btn.classList.remove('is-pulsing');
-    }, 450);
+    requestAnimationFrame(() => btn.classList.add('is-pulsing'));
   }
 
   function onKeyDown(e) {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (isEditableTarget(e.target)) return;
+    if (containerEl.classList.contains('is-replay-watching') || containerEl.classList.contains('is-hidden-for-replay')) return;
     const spec = POWER_SPECS.find((p) => p.key === e.key);
     if (!spec) return;
     e.preventDefault();

@@ -137,12 +137,62 @@ const BLOOD_DROP_SVG = `<svg class="pb-blood-drop" viewBox="354 297.48 316 450.5
 const X_LOGO_SVG = `<svg class="pb-x-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>`;
 const VERIFIED_CHECK_SVG = `<svg class="pb-x-badge" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.25 12c0-1.43-.88-2.67-2.19-3.34.46-1.39.2-2.9-.81-3.91s-2.52-1.27-3.91-.81c-.66-1.31-1.91-2.19-3.34-2.19s-2.67.88-3.33 2.19c-1.4-.46-2.91-.2-3.92.81s-1.26 2.52-.8 3.91c-1.31.67-2.2 1.91-2.2 3.34s.89 2.67 2.2 3.34c-.46 1.39-.21 2.9.8 3.91s2.52 1.26 3.91.81c.67 1.31 1.91 2.19 3.34 2.19s2.68-.88 3.34-2.19c1.39.45 2.9.2 3.91-.81s1.27-2.52.81-3.91c1.31-.67 2.19-1.91 2.19-3.34zm-11.71 4.2L6.8 12.46l1.41-1.42 2.26 2.26 4.8-5.23 1.47 1.36-6.2 6.77z"/></svg>`;
 
-const BLOOD_BRAND_BAR = `
-  <div class="pb-blood-brand">
-    <span class="pb-blood-lockup">${BLOOD_DROP_SVG}<span class="pb-blood-word">BLOODBATH</span></span>
-    <span class="pb-hatched-bar" aria-hidden="true"></span>
-  </div>
+function renderBloodBrandBar({ withClose = false, closeId = '' } = {}) {
+  const closeHtml = withClose
+    ? `<button class="pb-close-btn" type="button"${closeId ? ` id="${escapeHtml(closeId)}"` : ''} aria-label="Close and play again">✕</button>`
+    : '';
+  return `
+    <div class="pb-blood-brand">
+      <span class="pb-blood-lockup">${BLOOD_DROP_SVG}<span class="pb-blood-word">BLOODBATH</span></span>
+      <span class="pb-brand-right">
+        <span class="pb-hatched-bar" aria-hidden="true"></span>
+        ${closeHtml}
+      </span>
+    </div>
+  `;
+}
+
+const BLOOD_BRAND_BAR = renderBloodBrandBar();
+
+const CREATOR_CREDIT = `
+  <div class="pb-credit">created by <a href="https://x.com/saml_dev" target="_blank" rel="noopener noreferrer">@saml_dev</a></div>
 `;
+
+function formatGapSeconds(diffMs) {
+  const secs = Math.max(0.01, diffMs / 1000);
+  return `${secs.toFixed(2)}s`;
+}
+
+function buildPaceMetaHtml({ timeMs, isTop10, tenthMs, bestMs, isNewBest, runSummary }) {
+  const chips = [];
+  if (!isTop10 && Number.isFinite(tenthMs) && timeMs > tenthMs) {
+    chips.push(`<span class="pb-pace-delta">${formatGapSeconds(timeMs - tenthMs)} from Top 10</span>`);
+  }
+  if (!isNewBest && Number.isFinite(bestMs) && timeMs > bestMs) {
+    chips.push(`<span class="pb-pace-delta">${formatGapSeconds(timeMs - bestMs)} off best</span>`);
+  }
+  const discoveredCount = Number(runSummary?.discoveredCount);
+  const totalCombos = Number.isFinite(Number(runSummary?.totalCombos)) && Number(runSummary.totalCombos) > 0
+    ? Math.trunc(Number(runSummary.totalCombos))
+    : 10;
+  if (Number.isFinite(discoveredCount) && discoveredCount > 0) {
+    chips.push(`<span class="pb-combos-meta">${Math.trunc(discoveredCount)}/${totalCombos} combos discovered</span>`);
+  }
+  if (chips.length === 0) return '';
+  return `<div class="pb-pace-row">${chips.join('<span class="pb-pace-sep" aria-hidden="true">·</span>')}</div>`;
+}
+
+function buildShareTweetText({ timeMs, powersUsed, rank, isTop10, replayId }) {
+  const shareUrl = replayId
+    ? `https://bloodbath.saml.dev/?replay=${encodeURIComponent(replayId)}`
+    : 'https://bloodbath.saml.dev';
+  const powerWord = powersUsed === 1 ? 'power' : 'powers';
+  const cta = replayId ? 'Watch my replay & beat it:' : 'Try to beat it:';
+  if (isTop10 && rank != null) {
+    return `Cleared BLOODBATH in ${formatRunTime(timeMs)} (#${rank} global) — 10,000 → 0 in ${powersUsed} ${powerWord}. ${cta} ${shareUrl}`;
+  }
+  return `Cleared BLOODBATH in ${formatRunTime(timeMs)} — 10,000 → 0 in ${powersUsed} ${powerWord}. ${cta} ${shareUrl}`;
+}
 
 function medalForRank(rank) {
   return `#${rank}`;
@@ -219,33 +269,45 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
   });
 
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && openMode === 'board') close();
+    if (e.key !== 'Escape') return;
+    if (openMode === 'board') {
+      close();
+    } else if (openMode === 'complete') {
+      close();
+      if (typeof onPlayAgain === 'function') onPlayAgain();
+    }
   });
 
-  // Delegated click handler for Replay buttons on any rendered Top-10 list
-  card.addEventListener('click', async (e) => {
-    const btn = e.target.closest('button.pb-lb-replay[data-replay-id]');
-    if (!btn || btn.disabled) return;
-    const replayId = btn.dataset.replayId;
-    if (!replayId || typeof onWatchReplay !== 'function') return;
+  async function watchReplayById(replayId, triggerBtn = null) {
+    if (!replayId || typeof onWatchReplay !== 'function') return false;
     const seq = ++replayFetchSeq;
-    const prevText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '…';
+    const prevText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '…';
+    }
     try {
       const resp = await fetch(`/api/replay?id=${encodeURIComponent(replayId)}`, { cache: 'no-store' });
       const data = await resp.json();
-      if (seq !== replayFetchSeq || openMode === null) return;
+      if (seq !== replayFetchSeq) return false;
       if (resp.ok && data?.ok && data.replay) {
         close();
         onWatchReplay(data.entry, data.replay);
-        return;
+        return true;
       }
     } catch {}
-    if (seq === replayFetchSeq && btn.isConnected) {
-      btn.disabled = false;
-      btn.textContent = prevText;
+    if (seq === replayFetchSeq && triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevText;
     }
+    return false;
+  }
+
+  // Delegated click handler for Replay buttons on any rendered leaderboard or completion card
+  card.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-replay-id]');
+    if (!btn || btn.disabled) return;
+    watchReplayById(btn.dataset.replayId, btn);
   });
 
   async function fetchLeaderboard() {
@@ -304,17 +366,25 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
       profile.bestMs = data.bestMs;
     }
     saveProfile(profile);
+    const nextTop10 = Array.isArray(data.top10) ? data.top10 : cachedBoard.top10;
+    const nextTenthMs = Number.isFinite(data.tenthMs)
+      ? data.tenthMs
+      : (nextTop10.length >= 10 ? nextTop10[9].timeMs : cachedBoard.tenthMs);
     cachedBoard = {
-      top10: Array.isArray(data.top10) ? data.top10 : cachedBoard.top10,
-      totalPlayers: Number(data.totalPlayers || 0),
-      tenthMs: Array.isArray(data.top10) && data.top10.length >= 10 ? data.top10[9].timeMs : null,
+      top10: nextTop10,
+      totalPlayers: Number(data.totalPlayers || nextTop10.length || 0),
+      tenthMs: nextTenthMs ?? null,
     };
-    return data;
+    return {
+      ...data,
+      replayId: data.replayId || data.entryId || null,
+      tenthMs: cachedBoard.tenthMs,
+    };
   }
 
   function renderBoardRows(top10) {
     if (!top10 || top10.length === 0) {
-      return `<div class="pb-lb-empty">No runs recorded yet. Be the first #1!</div>`;
+      return `<div class="pb-lb-empty">No runs recorded yet. Be the first #1.</div>`;
     }
     return top10.map((row) => {
       const rankNum = Math.max(1, Math.trunc(Number(row.rank) || 1));
@@ -322,15 +392,15 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
       const topClass = rankNum === 1 ? ' is-rank-1' : (rankNum <= 3 ? ' is-podium' : '');
       const xHandle = typeof row.xUsername === 'string' && /^[A-Za-z0-9_]{1,15}$/.test(row.xUsername) ? row.xUsername : '';
       const nameHtml = xHandle
-        ? `<a class="pb-lb-x-link" href="https://x.com/${escapeHtml(xHandle)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(xHandle)}${VERIFIED_CHECK_SVG}</a>`
-        : escapeHtml(row.name);
+        ? `<a class="pb-lb-x-link" href="https://x.com/${escapeHtml(xHandle)}" target="_blank" rel="noopener noreferrer"><span class="pb-lb-handle">@${escapeHtml(xHandle)}</span>${VERIFIED_CHECK_SVG}</a>`
+        : `<span class="pb-lb-handle">${escapeHtml(row.name)}</span>`;
       const replayBtn = row.replayId && typeof onWatchReplay === 'function'
         ? `<button class="pb-lb-replay" type="button" data-replay-id="${escapeHtml(row.replayId)}" title="Watch replay" aria-label="Watch #${rankNum} replay">▶</button>`
         : `<span class="pb-lb-replay-gap" aria-hidden="true"></span>`;
       return `
         <div class="pb-lb-row${isMe ? ' is-me' : ''}${topClass}">
           <span class="pb-lb-rank">${medalForRank(rankNum)}</span>
-          <span class="pb-lb-name">${nameHtml}${isMe ? ' <em class="pb-you">YOU</em>' : ''}</span>
+          <span class="pb-lb-name">${nameHtml}${isMe ? `<em class="pb-you">YOU</em>` : ''}</span>
           <span class="pb-lb-time">${formatRunTime(row.timeMs)}</span>
           ${replayBtn}
         </div>
@@ -350,7 +420,8 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
         <div class="pb-modal-title">${BLOOD_DROP_SVG}<span>TOP 10</span></div>
         <button class="pb-close-btn" type="button" aria-label="Close">✕</button>
       </div>
-      <div class="pb-lb-list"><div class="pb-lb-empty">loading records…</div></div>
+      <div class="pb-lb-list"><div class="pb-lb-empty">Loading records…</div></div>
+      ${CREATOR_CREDIT}
     `;
     card.querySelector('.pb-close-btn')?.addEventListener('click', close);
 
@@ -358,27 +429,33 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
     if (openMode !== 'board') return;
 
     const myPbLine = profile.bestMs != null
-      ? `best: <strong>${formatRunTime(profile.bestMs)}</strong>${xAuth.username ? ` · @${escapeHtml(xAuth.username)}` : (profile.name ? ` · ${escapeHtml(profile.name)}` : '')}`
-      : (xAuth.username ? `verified as <strong>@${escapeHtml(xAuth.username)}</strong>` : 'wipe out the island to claim #1.');
+      ? `Best: <strong>${formatRunTime(profile.bestMs)}</strong>${xAuth.username ? ` · @${escapeHtml(xAuth.username)}` : (profile.name ? ` · ${escapeHtml(profile.name)}` : '')}`
+      : (xAuth.username ? `Verified as <strong>@${escapeHtml(xAuth.username)}</strong>` : 'Wipe out the island to claim #1.');
 
     const footActions = xAuth.username
-      ? `<button class="pb-link-btn" id="pb-x-logout" type="button">sign out 𝕏</button>`
+      ? `<button class="pb-link-btn pb-link-x" id="pb-x-logout" type="button">${X_LOGO_SVG}<span>Sign out</span></button>`
       : [
-          xAuth.enabled ? `<button class="pb-link-btn pb-link-x" id="pb-x-verify-board" type="button">${X_LOGO_SVG}<span>verify with X</span></button>` : '',
-          (profile.name || profile.bestMs != null) ? `<button class="pb-link-btn" id="pb-edit-name" type="button">rename ↗</button>` : '',
+          xAuth.enabled ? `<button class="pb-link-btn pb-link-x" id="pb-x-verify-board" type="button">${X_LOGO_SVG}<span>Verify with X</span></button>` : '',
+          (profile.name || profile.bestMs != null) ? `<button class="pb-link-btn" id="pb-edit-name" type="button">Rename</button>` : '',
         ].filter(Boolean).join('');
+
+    const hasReplayRow = typeof onWatchReplay === 'function' && (data.top10 || []).some((row) => Boolean(row.replayId));
+    const subParts = ['Fastest island wipeouts'];
+    if (data.totalPlayers > 0) subParts.push(`${data.totalPlayers.toLocaleString('en-US')} runners`);
+    if (hasReplayRow) subParts.push('tap ▶ to watch replay');
 
     card.innerHTML = `
       <div class="pb-modal-head">
         <div class="pb-modal-title">${BLOOD_DROP_SVG}<span>TOP 10</span></div>
         <button class="pb-close-btn" type="button" aria-label="Close">✕</button>
       </div>
-      <div class="pb-lb-sub">fastest island wipeouts${data.totalPlayers > 0 ? ` · ${data.totalPlayers.toLocaleString('en-US')} runners` : ''}</div>
+      <div class="pb-lb-sub">${subParts.join(' · ')}</div>
       <div class="pb-lb-list">${renderBoardRows(data.top10)}</div>
       <div class="pb-lb-foot">
         <div class="pb-pb-text">${myPbLine}</div>
         <div class="pb-foot-actions">${footActions}</div>
       </div>
+      ${CREATOR_CREDIT}
     `;
     card.querySelector('.pb-close-btn')?.addEventListener('click', close);
     card.querySelector('#pb-edit-name')?.addEventListener('click', () => openRenameView());
@@ -406,6 +483,7 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
           <button class="pb-btn pb-btn-gold" type="submit" id="pb-rename-save">Save Name</button>
         </div>
       </form>
+      ${CREATOR_CREDIT}
     `;
     card.querySelector('.pb-close-btn')?.addEventListener('click', close);
     card.querySelector('#pb-rename-back')?.addEventListener('click', openLeaderboard);
@@ -454,8 +532,9 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
    * - Returning / X-verified players submit directly in 1 round-trip (zero pre-fetch!).
    * - First-time anonymous or expired-@X players warm the Top-10 & auth state in parallel.
    */
-  async function prepareRunComplete(timeMs, powersUsed, replay = null, runToken = null) {
+  async function prepareRunComplete(timeMs, powersUsed, replay = null, runToken = null, runSummary = null, oauthError = null) {
     replayFetchSeq += 1;
+    const retryArgs = { timeMs, powersUsed, replay, runToken };
 
     const needsAuthCheck = (!profile.name && !xAuth.username)
       || (profile.name.startsWith('@') && !xAuth.username);
@@ -473,6 +552,10 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
           powersUsed,
           replay,
           runToken,
+          runSummary,
+          oauthError,
+          retryArgs,
+          tenthMs: cachedBoard.tenthMs,
           projectedRank,
           projectedTop10,
         };
@@ -491,6 +574,8 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
           res,
           finalTimeMs: res.timeMs || timeMs,
           powersUsed,
+          runSummary,
+          retryArgs,
           projectedTop10: Boolean(res.isTop10),
           projectedRank: Math.max(1, Math.trunc(Number(res.runRank || res.rank || 1))),
         };
@@ -505,6 +590,10 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
           powersUsed,
           replay,
           runToken,
+          runSummary,
+          oauthError,
+          retryArgs,
+          tenthMs: cachedBoard.tenthMs,
           projectedRank,
           projectedTop10: false,
         };
@@ -517,9 +606,12 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
           isNewBest: false,
           error: res.error,
           top10: cachedBoard.top10,
+          tenthMs: cachedBoard.tenthMs,
         },
         finalTimeMs: timeMs,
         powersUsed,
+        runSummary,
+        retryArgs,
         projectedTop10: false,
         projectedRank: null,
       };
@@ -532,9 +624,12 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
           isNewBest: false,
           error: 'Could not reach leaderboard.',
           top10: cachedBoard.top10,
+          tenthMs: cachedBoard.tenthMs,
         },
         finalTimeMs: timeMs,
         powersUsed,
+        runSummary,
+        retryArgs,
         projectedTop10: false,
         projectedRank: null,
       };
@@ -544,7 +639,8 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
   /**
    * Safe fallback when slow-mo hits maxWaitMs on a stalled network before prepareRunComplete settles.
    */
-  function buildTimeoutFallback(timeMs, powersUsed, replay = null, runToken = null) {
+  function buildTimeoutFallback(timeMs, powersUsed, replay = null, runToken = null, runSummary = null) {
+    const retryArgs = { timeMs, powersUsed, replay, runToken };
     if (!profile.name && !xAuth.username) {
       const hasBoard = cachedBoard.top10.length > 0;
       const projectedRank = hasBoard ? estimateProjectedRank(timeMs) : null;
@@ -555,6 +651,10 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
         powersUsed,
         replay,
         runToken,
+        runSummary,
+        oauthError: null,
+        retryArgs,
+        tenthMs: cachedBoard.tenthMs,
         projectedRank,
         projectedTop10: false,
       };
@@ -567,9 +667,12 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
         isNewBest: false,
         error: 'Still verifying run…',
         top10: cachedBoard.top10,
+        tenthMs: cachedBoard.tenthMs,
       },
       finalTimeMs: timeMs,
       powersUsed,
+      runSummary,
+      retryArgs,
       projectedTop10: false,
       projectedRank: null,
     };
@@ -581,7 +684,7 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
    */
   function presentPreparedRunComplete(prepared) {
     if (!prepared) return { projectedTop10: false, projectedRank: 1 };
-    const { projectedTop10, projectedRank } = prepared;
+    const { projectedTop10, projectedRank, runSummary = null, retryArgs = null } = prepared;
 
     if (projectedTop10 && typeof onTop10Celebrate === 'function') {
       onTop10Celebrate(projectedRank);
@@ -593,12 +696,22 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
     overlay.setAttribute('aria-hidden', 'false');
 
     if (prepared.mode === 'first_time') {
-      const { timeMs, powersUsed, replay, runToken } = prepared;
+      const { timeMs, powersUsed, replay, runToken, oauthError = null } = prepared;
+      const tenthMs = prepared.tenthMs ?? cachedBoard.tenthMs;
       const badgeHtml = projectedTop10 && projectedRank != null
         ? `<div class="pb-top10-banner">${projectedRank === 1 ? 'NEW #1 WORLD RECORD' : `TOP 10 · RANK #${projectedRank}`}</div>`
         : (projectedRank != null
-          ? `<div class="pb-rank-hero"><span class="pb-rank-label">rank</span><span class="pb-rank-num">#${projectedRank}</span></div>`
-          : `<div class="pb-rank-hero"><span class="pb-rank-label">island cleared</span></div>`);
+          ? `<div class="pb-rank-hero"><span class="pb-rank-label">Rank</span><span class="pb-rank-num">#${projectedRank}</span></div>`
+          : `<div class="pb-rank-hero"><span class="pb-rank-label">Island cleared</span></div>`);
+
+      const paceMetaHtml = buildPaceMetaHtml({
+        timeMs,
+        isTop10: projectedTop10,
+        tenthMs,
+        bestMs: profile.bestMs,
+        isNewBest: false,
+        runSummary,
+      });
 
       const xSignInBlock = xAuth.enabled ? `
         <button class="pb-btn pb-btn-x" type="button" id="pb-first-x-btn">${X_LOGO_SVG}<span>Verify with X</span></button>
@@ -606,28 +719,38 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
       ` : '';
 
       card.innerHTML = `
-        ${BLOOD_BRAND_BAR}
+        ${renderBloodBrandBar({ withClose: true, closeId: 'pb-first-close' })}
         ${badgeHtml}
         <div class="pb-hero-time">${formatRunTime(timeMs)}</div>
         <div class="pb-hero-meta"><span>${powersUsed} power${powersUsed === 1 ? '' : 's'} used</span></div>
+        ${paceMetaHtml}
         ${xSignInBlock}
         <form class="pb-name-form" id="pb-first-form" novalidate>
-          ${xAuth.enabled ? '' : '<label class="pb-name-label" for="pb-name-input">enter your name for the global leaderboard</label>'}
+          ${xAuth.enabled ? '' : '<label class="pb-name-label" for="pb-name-input">Enter your name for the global leaderboard</label>'}
           <input class="pb-name-input" id="pb-name-input" type="text" maxlength="16"
                  autocomplete="off" data-1p-ignore="true" data-lpignore="true"
-                 spellcheck="false" placeholder="your name (2–16 chars)" />
-          <div class="pb-name-err" id="pb-name-err"></div>
+                 spellcheck="false" placeholder="Display name (2–16 chars)" />
+          <div class="pb-name-err" id="pb-name-err">${oauthError ? escapeHtml(oauthError) : ''}</div>
           <div class="pb-btn-row">
-            <button class="pb-btn pb-btn-gold" type="submit" id="pb-submit-btn">Save Score ↗</button>
+            <button class="pb-btn pb-btn-ghost" type="button" id="pb-first-play-again">Play Again</button>
+            <button class="pb-btn pb-btn-gold" type="submit" id="pb-submit-btn">Save Score</button>
           </div>
         </form>
+        ${CREATOR_CREDIT}
       `;
+
+      const closeAndReplay = () => {
+        close();
+        if (typeof onPlayAgain === 'function') onPlayAgain();
+      };
+      card.querySelector('#pb-first-close')?.addEventListener('click', closeAndReplay);
+      card.querySelector('#pb-first-play-again')?.addEventListener('click', closeAndReplay);
 
       const input = card.querySelector('#pb-name-input');
       const errEl = card.querySelector('#pb-name-err');
       const submitBtn = card.querySelector('#pb-submit-btn');
       card.querySelector('#pb-first-x-btn')?.addEventListener('click', () => {
-        startXSignIn({ timeMs, powersUsed, replay, runToken });
+        startXSignIn({ timeMs, powersUsed, replay, runToken, runSummary });
       });
       setTimeout(() => input?.focus(), 60);
 
@@ -650,81 +773,205 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
         }
         errEl.textContent = '';
         submitBtn.disabled = true;
-        submitBtn.textContent = 'Verifying…';
+        submitBtn.textContent = 'Saving…';
         try {
           const res = await submitScore(check.name, timeMs, powersUsed, replay, runToken);
           if (!res.ok) {
             errEl.textContent = res.error;
             submitBtn.disabled = false;
-            submitBtn.textContent = 'Save Score ↗';
+            submitBtn.textContent = 'Save Score';
             return;
           }
           if (res.isTop10 && !projectedTop10 && typeof onTop10Celebrate === 'function') {
             onTop10Celebrate(res.runRank);
           }
-          renderCompletedCard(res, res.timeMs || timeMs, powersUsed);
+          renderCompletedCard(res, res.timeMs || timeMs, powersUsed, retryArgs, runSummary);
         } catch {
           errEl.textContent = 'Could not reach leaderboard. Try again.';
           submitBtn.disabled = false;
-          submitBtn.textContent = 'Save Score ↗';
+          submitBtn.textContent = 'Save Score';
         }
       });
       return { projectedTop10, projectedRank };
     }
 
-    renderCompletedCard(prepared.res, prepared.finalTimeMs, prepared.powersUsed);
+    renderCompletedCard(
+      prepared.res,
+      prepared.finalTimeMs,
+      prepared.powersUsed,
+      retryArgs || {
+        timeMs: prepared.finalTimeMs,
+        powersUsed: prepared.powersUsed,
+        replay: prepared.replay ?? null,
+        runToken: prepared.runToken ?? null,
+      },
+      runSummary,
+    );
     return { projectedTop10, projectedRank };
   }
 
   /**
    * Direct open fallback (used for OAuth callback resume or slow-network fallback).
    */
-  async function handleRunComplete(timeMs, powersUsed, replay = null, runToken = null) {
-    const prepared = await prepareRunComplete(timeMs, powersUsed, replay, runToken);
+  async function handleRunComplete(timeMs, powersUsed, replay = null, runToken = null, runSummary = null, oauthError = null) {
+    const prepared = await prepareRunComplete(timeMs, powersUsed, replay, runToken, runSummary, oauthError);
     return presentPreparedRunComplete(prepared);
   }
 
-  function renderCompletedCard(res, timeMs, powersUsed) {
+  function renderCompletedCard(res, timeMs, powersUsed, retryArgs = null, runSummary = null) {
     const isTop10 = Boolean(res.isTop10);
     const rawRank = res.runRank ?? res.rank;
     const rank = rawRank != null && Number.isFinite(Number(rawRank)) ? Math.max(1, Math.trunc(Number(rawRank))) : null;
+    const top10 = res.top10 || cachedBoard.top10;
+    const tenthMs = Number.isFinite(res.tenthMs) ? res.tenthMs : cachedBoard.tenthMs;
+    const replayId = res.replayId || res.entryId || null;
     overlay.classList.toggle('is-top10', isTop10);
 
     const banner = isTop10 && rank != null
       ? `<div class="pb-top10-banner">${rank === 1 ? '#1 WORLD RECORD' : `TOP 10 · RANK #${rank}`}</div>`
       : (rank != null
-        ? `<div class="pb-rank-hero"><span class="pb-rank-label">rank</span><span class="pb-rank-num">#${rank}</span></div>`
-        : `<div class="pb-rank-hero"><span class="pb-rank-label">island cleared</span></div>`);
+        ? `<div class="pb-rank-hero"><span class="pb-rank-label">Rank</span><span class="pb-rank-num">#${rank}</span></div>`
+        : `<div class="pb-rank-hero"><span class="pb-rank-label">Island cleared</span></div>`);
 
     const bestMs = Number.isFinite(res.bestMs) ? res.bestMs : profile.bestMs;
     const pbTag = res.isNewBest
       ? `<span class="pb-hl-tag">NEW BEST</span>`
-      : (bestMs != null ? `<span>· best ${formatRunTime(bestMs)}</span>` : '');
+      : (bestMs != null ? `<span>· Best ${formatRunTime(bestMs)}</span>` : '');
+    const paceMetaHtml = buildPaceMetaHtml({
+      timeMs,
+      isTop10,
+      tenthMs,
+      bestMs,
+      isNewBest: Boolean(res.isNewBest),
+      runSummary,
+    });
     const errNote = res.error ? `<div class="pb-name-err">${escapeHtml(res.error)}</div>` : '';
-    const xVerifyCta = (!xAuth.username && xAuth.enabled && !res.error)
-      ? `<button class="pb-btn pb-btn-x pb-btn-x-sm" type="button" id="pb-complete-x-btn">${X_LOGO_SVG}<span>Verify with X</span></button>`
-      : '';
+
+    const displayName = xAuth.username ? `@${xAuth.username}` : profile.name;
+    const top1 = Array.isArray(top10) && top10.length > 0 ? top10[0] : null;
+    const watchTop1Html = (top1?.replayId && rank !== 1 && typeof onWatchReplay === 'function')
+      ? `<div class="pb-watch-top-row"><span class="pb-watch-top-hint">Tap ▶ on any run to replay</span><button class="pb-watch-top-btn" type="button" data-replay-id="${escapeHtml(top1.replayId)}">Watch #1 ▶</button></div>`
+      : ((typeof onWatchReplay === 'function' && (top10 || []).some((row) => Boolean(row.replayId)))
+        ? `<div class="pb-watch-top-row"><span class="pb-watch-top-hint">Tap ▶ on any run to replay</span></div>`
+        : '');
+
+    let actionButtonsHtml = '';
+    let secondaryRowHtml = '';
+
+    if (res.error && retryArgs && retryArgs.runToken) {
+      actionButtonsHtml = `
+        <button class="pb-btn pb-btn-ghost" type="button" id="pb-play-again">Play Again</button>
+        <button class="pb-btn pb-btn-gold" type="button" id="pb-retry-save">Retry Save</button>
+      `;
+    } else if (!res.error) {
+      const tweetText = buildShareTweetText({
+        timeMs,
+        powersUsed,
+        rank,
+        isTop10,
+        replayId: res.isNewBest ? replayId : null,
+      });
+      const postOnXUrl = `https://x.com/intent/tweet?text=${encodeURIComponent(tweetText)}`;
+      actionButtonsHtml = `
+        <a class="pb-btn pb-btn-x" href="${postOnXUrl}" target="_blank" rel="noopener noreferrer">${X_LOGO_SVG}<span>Post on X</span></a>
+        <button class="pb-btn pb-btn-gold" type="button" id="pb-play-again">Play Again</button>
+      `;
+      if (!xAuth.username && xAuth.enabled) {
+        secondaryRowHtml = `
+          <div class="pb-x-secondary-row">
+            <button class="pb-link-btn pb-link-x" type="button" id="pb-complete-x-btn">${X_LOGO_SVG}<span>Verify with X</span></button>
+          </div>
+        `;
+      }
+    } else {
+      actionButtonsHtml = `
+        <button class="pb-btn pb-btn-gold" type="button" id="pb-play-again">Play Again</button>
+      `;
+    }
 
     card.innerHTML = `
-      ${BLOOD_BRAND_BAR}
+      ${renderBloodBrandBar({ withClose: true, closeId: 'pb-complete-close' })}
       ${banner}
       <div class="pb-hero-time">${formatRunTime(timeMs)}</div>
-      <div class="pb-hero-meta"><span>${escapeHtml(xAuth.username ? `@${xAuth.username}` : profile.name)} · ${powersUsed} power${powersUsed === 1 ? '' : 's'}</span>${pbTag}</div>
+      <div class="pb-hero-meta"><span>${escapeHtml(displayName)} · ${powersUsed} power${powersUsed === 1 ? '' : 's'}</span>${pbTag}</div>
+      ${paceMetaHtml}
       ${errNote}
-      <div class="pb-lb-list pb-lb-compact">${renderBoardRows(res.top10 || cachedBoard.top10)}</div>
-      <div class="pb-btn-row">
-        ${xVerifyCta}
-        <button class="pb-btn pb-btn-gold" type="button" id="pb-play-again">Play Again ↻</button>
-      </div>
+      ${watchTop1Html}
+      <div class="pb-lb-list pb-lb-compact">${renderBoardRows(top10)}</div>
+      <div class="pb-btn-row">${actionButtonsHtml}</div>
+      ${secondaryRowHtml}
+      ${CREATOR_CREDIT}
     `;
     const listEl = card.querySelector('.pb-lb-compact');
     if (listEl) listEl.scrollTop = 0;
 
-    card.querySelector('#pb-complete-x-btn')?.addEventListener('click', () => startXSignIn(null));
-    card.querySelector('#pb-play-again')?.addEventListener('click', () => {
+    const closeAndReplay = () => {
       close();
       if (typeof onPlayAgain === 'function') onPlayAgain();
-    });
+    };
+    card.querySelector('#pb-complete-close')?.addEventListener('click', closeAndReplay);
+    card.querySelector('#pb-complete-x-btn')?.addEventListener('click', () => startXSignIn(null));
+    card.querySelector('#pb-play-again')?.addEventListener('click', closeAndReplay);
+
+    const retryBtn = card.querySelector('#pb-retry-save');
+    if (retryBtn && retryArgs) {
+      retryBtn.addEventListener('click', async () => {
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Saving…';
+        try {
+          const retryName = xAuth.username ? `@${xAuth.username}` : profile.name;
+          const retryRes = await submitScore(
+            retryName,
+            retryArgs.timeMs,
+            retryArgs.powersUsed,
+            retryArgs.replay,
+            retryArgs.runToken,
+          );
+          if (!retryRes.ok) {
+            renderCompletedCard(
+              {
+                isTop10: false,
+                runRank: null,
+                isNewBest: false,
+                error: retryRes.error,
+                top10: cachedBoard.top10,
+                tenthMs: cachedBoard.tenthMs,
+              },
+              retryArgs.timeMs,
+              retryArgs.powersUsed,
+              retryArgs,
+              runSummary,
+            );
+            return;
+          }
+          if (retryRes.isTop10 && typeof onTop10Celebrate === 'function') {
+            onTop10Celebrate(retryRes.runRank);
+          }
+          renderCompletedCard(
+            retryRes,
+            retryRes.timeMs || retryArgs.timeMs,
+            retryArgs.powersUsed,
+            retryArgs,
+            runSummary,
+          );
+        } catch {
+          renderCompletedCard(
+            {
+              isTop10: false,
+              runRank: null,
+              isNewBest: false,
+              error: 'Could not reach leaderboard.',
+              top10: cachedBoard.top10,
+              tenthMs: cachedBoard.tenthMs,
+            },
+            retryArgs.timeMs,
+            retryArgs.powersUsed,
+            retryArgs,
+            runSummary,
+          );
+        }
+      });
+    }
   }
 
   // Resume seamlessly if returning from X OAuth redirect
@@ -740,7 +987,8 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
     overlay.setAttribute('aria-hidden', 'false');
     card.innerHTML = `
       ${BLOOD_BRAND_BAR}
-      <div class="pb-lb-empty">completing X verification…</div>
+      <div class="pb-lb-empty">Completing X verification…</div>
+      ${CREATOR_CREDIT}
     `;
 
     try {
@@ -760,7 +1008,13 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
 
     if (xStatus === 'ok' && xAuth.username) {
       if (pending && pending.runToken && pending.replay) {
-        await handleRunComplete(pending.timeMs, pending.powersUsed, pending.replay, pending.runToken);
+        await handleRunComplete(
+          pending.timeMs,
+          pending.powersUsed,
+          pending.replay,
+          pending.runToken,
+          pending.runSummary ?? null,
+        );
         try { sessionStorage.removeItem(PENDING_RUN_KEY); } catch {}
       } else {
         try { sessionStorage.removeItem(PENDING_RUN_KEY); } catch {}
@@ -774,7 +1028,15 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
         openLeaderboard();
       }
     } else if (pending && pending.runToken && pending.replay) {
-      await handleRunComplete(pending.timeMs, pending.powersUsed, pending.replay, pending.runToken);
+      const oauthError = "X verification didn't complete — enter a display name below to save your run.";
+      await handleRunComplete(
+        pending.timeMs,
+        pending.powersUsed,
+        pending.replay,
+        pending.runToken,
+        pending.runSummary ?? null,
+        oauthError,
+      );
       try { sessionStorage.removeItem(PENDING_RUN_KEY); } catch {}
     } else {
       try { sessionStorage.removeItem(PENDING_RUN_KEY); } catch {}
@@ -786,8 +1048,7 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
     }
   }
 
-  // Warm the leaderboard & auth state silently on load, or immediately handle OAuth callback
-  fetchLeaderboard();
+  // Handle OAuth callback immediately; avoid eagerly fetching leaderboard on bounce traffic
   if (new URLSearchParams(window.location.search).has('x_auth')) {
     handleOAuthReturn();
   } else {
@@ -801,6 +1062,7 @@ export function createLeaderboardUI({ onPlayAgain, onTop10Celebrate, onWatchRepl
     presentPreparedRunComplete,
     buildTimeoutFallback,
     handleRunComplete,
+    watchReplayById,
     getProfile: () => ({ ...profile }),
     isOpen: () => openMode !== null,
   };

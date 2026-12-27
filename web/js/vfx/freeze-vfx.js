@@ -899,18 +899,6 @@ export function createFreezeVfx(gl, iceGeom) {
 
     if (ringCount === 0 && spireCount === 0 && flakeCount === 0) return;
 
-    // Save WebGL state so host renderer stays clean
-    const prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
-    const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
-    const prevBlend = gl.isEnabled(gl.BLEND);
-    const prevDepthTest = gl.isEnabled(gl.DEPTH_TEST);
-    const prevDepthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
-    const prevCull = gl.isEnabled(gl.CULL_FACE);
-    const prevBlendSrcRgb = gl.getParameter(gl.BLEND_SRC_RGB);
-    const prevBlendDstRgb = gl.getParameter(gl.BLEND_DST_RGB);
-    const prevBlendSrcAlpha = gl.getParameter(gl.BLEND_SRC_ALPHA);
-    const prevBlendDstAlpha = gl.getParameter(gl.BLEND_DST_ALPHA);
-
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
@@ -973,15 +961,46 @@ export function createFreezeVfx(gl, iceGeom) {
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, flakeCount);
     }
 
-    // Restore WebGL state
-    gl.depthMask(prevDepthMask);
-    gl.blendFuncSeparate(prevBlendSrcRgb, prevBlendDstRgb, prevBlendSrcAlpha, prevBlendDstAlpha);
-    if (prevBlend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
-    if (prevDepthTest) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
-    if (prevCull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
-    gl.bindVertexArray(prevVao);
-    gl.useProgram(prevProg);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
   }
 
-  return { trigger, update, render };
+  function warm(vp, camRight, camUp) {
+    if (!vp) return;
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+
+    gl.depthMask(true);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(spireProg);
+    gl.uniformMatrix4fv(spireLoc.uVP, false, vp);
+    gl.uniform3f(spireLoc.uViewDir, 0, 0.6, 0.8);
+    gl.uniform1f(spireLoc.uTime, 0);
+    gl.bindVertexArray(spireVao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 1);
+
+    gl.depthMask(false);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(ringProg);
+    gl.uniformMatrix4fv(ringLoc.uVP, false, vp);
+    gl.uniform1f(ringLoc.uTime, 0);
+    gl.bindVertexArray(ringVao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(flakeProg);
+    gl.uniformMatrix4fv(flakeLoc.uVP, false, vp);
+    gl.uniform3f(flakeLoc.uCamRight, camRight[0], camRight[1], camRight[2]);
+    gl.uniform3f(flakeLoc.uCamUp, camUp[0], camUp[1], camUp[2]);
+    gl.bindVertexArray(flakeVao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
+  }
+
+  return { trigger, update, render, warm };
 }

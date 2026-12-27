@@ -97,42 +97,14 @@ export function createCelebrationFx(canvas) {
     });
   }
 
-  function launchSlowMoKill(screenX, screenY) {
+  function launchSlowMoKill() {
     if (!canvas || !ctx) return;
-    clearTimers();
-    const w = canvas.width;
-    const h = canvas.height;
-    const cx = Number.isFinite(screenX) ? Math.max(w * 0.12, Math.min(w * 0.88, screenX)) : w * 0.5;
-    const cy = Number.isFinite(screenY) ? Math.max(h * 0.14, Math.min(h * 0.86, screenY)) : h * 0.48;
+    stop();
     active = true;
-    flashColor = '255, 72, 92';
-    flashAlpha = 0.72;
-    crimsonVignette = 1.0;
+    flashColor = '255, 104, 114';
+    flashAlpha = 0.32;
+    crimsonVignette = 0.72;
     crimsonHolding = true;
-
-    const maxRad = Math.max(w, h) * 0.62;
-    rings.push({ x: cx, y: cy, r: 10, maxR: maxRad, color: '#e11d38', life: 0, maxLife: 0.95 });
-    rings.push({ x: cx, y: cy, r: 6, maxR: maxRad * 0.58, color: '#ffffff', life: 0, maxLife: 0.62 });
-
-    // Burst of crisp crimson & ember sparks radiating from the final kill point
-    const count = 42;
-    for (let i = 0; i < count; i++) {
-      const ang = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
-      const spd = 110 + Math.random() * 290;
-      sparks.push({
-        x: cx,
-        y: cy,
-        px: cx,
-        py: cy,
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd,
-        color: i % 4 === 0 ? '#ffffff' : (i % 2 === 0 ? '#ff3b57' : '#e11d38'),
-        size: 2.0 + Math.random() * 2.8,
-        life: 0,
-        maxLife: 0.75 + Math.random() * 0.55,
-        twinkle: Math.random() * 6.28,
-      });
-    }
   }
 
   function releaseSlowMo() {
@@ -247,7 +219,7 @@ export function createCelebrationFx(canvas) {
       ctx.fillRect(0, 0, w, h);
     }
     if (flashAlpha > 0.004) {
-      flashAlpha = Math.max(0, flashAlpha - dt * 1.85);
+      flashAlpha = Math.max(0, flashAlpha - dt * (crimsonHolding ? 7 : 1.85));
       ctx.fillStyle = `rgba(${flashColor}, ${(flashAlpha * 0.42).toFixed(3)})`;
       ctx.fillRect(0, 0, w, h);
     }

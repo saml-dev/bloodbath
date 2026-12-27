@@ -44,10 +44,10 @@ pub const M_VORTEX_X100: u64 = 21  // tornado X * 100
 pub const M_VORTEX_Y100: u64 = 22  // tornado Y * 100
 pub const M_POPS_TICK: u64 = 23    // cartoon pops this tick (drives SFX/sparks)
 pub const M_LAST_POWER: u64 = 24
-pub const M_FEAR_TIMER: u64 = 25   // reserved
-pub const M_FEAR_X100: u64 = 26
-pub const M_FEAR_Y100: u64 = 27
-pub const M_COMBO_EVENT: u64 = 28  // packed: (seq << 8) | combo_id (1..7)
+pub const M_BH_TIMER: u64 = 25     // bits 0..8 = remaining ticks, bits 9..11 = elem (0=void, 1=plasma, 2=lens)
+pub const M_BH_X100: u64 = 26      // active Black Hole X * 100
+pub const M_BH_Y100: u64 = 27      // active Black Hole Y * 100
+pub const M_COMBO_EVENT: u64 = 28  // packed: (seq << 8) | combo_id (1..10)
 pub const M_COMBO_X100: u64 = 29   // combo epicenter X * 100
 pub const M_COMBO_Y100: u64 = 30   // combo epicenter Y * 100
 pub const M_VOLCANO_SPENT: u64 = 31 // 1 once the volcano has erupted this run (resets on PWR_RESET)
@@ -65,7 +65,10 @@ pub const COMBO_BLIZZARDNADO: u32 = 3u32  // Freeze + Tornado
 pub const COMBO_VOLCANO: u32 = 4u32       // Meteor/Lightning/Fire directly on the Volcano!
 pub const COMBO_ICE_SHATTER: u32 = 5u32   // Meteor/Lightning smashing Frozen islanders!
 pub const COMBO_ELECTRIC_RAVE: u32 = 6u32 // Lightning on a Tiki Party Bonfire!
-pub const COMBO_STEAM_QUENCH: u32 = 7u32  // Freeze extinguishing a Wildfire!
+pub const COMBO_STEAM_QUENCH: u32 = 7u32  // Freeze + Fire Thermal Shock!
+pub const COMBO_PRISM_BEAM: u32 = 8u32    // Death Ray refracted through a Tornado!
+pub const COMBO_PLASMA_COLLAPSE: u32 = 9u32 // Fire/Meteor feeding a Black Hole!
+pub const COMBO_GRAVITY_LENS: u32 = 10u32 // Death Ray bending & detonating a Black Hole!
 
 // Grid cell offsets (stride 4 f32)
 pub const G_HEIGHT: u64 = 0      // 0..1 3D elevation
@@ -92,6 +95,8 @@ pub const PWR_VORTEX: u32 = 5    // Towering drifting 3D tornado sucks up & flin
 pub const PWR_FIRESTORM: u32 = 6 // Wildfire sets islanders ablaze — they sprint for the ocean!
 pub const PWR_PARTY: u32 = 7     // Drops glowing Tiki Party Bonfire — islanders swarm & dance!
 pub const PWR_RESET: u32 = 8     // Restores the tropical paradise island to pristine state!
+pub const PWR_BLACKHOLE: u32 = 9 // Swirling gravity well pulls crowds into a knot, then implodes!
+pub const PWR_DEATHRAY: u32 = 10 // Orbital plasma beam — drag to carve & refract through tornadoes!
 
 pub const SEA_LEVEL: f32 = 0.28f32
 pub const DEEP_WATER_LEVEL: f32 = 0.17f32
@@ -198,13 +203,18 @@ priv fn trigger_volcano_eruption(mut meta: [u32], mut grid: [f32], mut agents: [
             }
         }
     }
+    let kills: u32 = 0u32
     for i in 0..n {
         let ab = i * AGENT_STRIDE
         if agents[ab + A_ALIVE] <= 0.0f32 { continue }
         let dx = agents[ab + A_X] - 32.0f32
         let dy = agents[ab + A_Y] - 32.0f32
         let d2 = dx * dx + dy * dy
-        if d2 < 230.0f32 {
+        if d2 < 100.0f32 {
+            agents[ab + A_ALIVE] = 0.0f32
+            agents[ab + A_STATE] = ST_JUST_POPPED
+            kills += 1u32
+        } else if d2 < 230.0f32 {
             let dist = std.f32.sqrt(d2 + 0.1f32)
             let inv = 1.0f32 / dist
             let prox = clamp_f(1.0f32 - dist / 15.2f32, 0.0f32, 1.0f32)
@@ -215,6 +225,12 @@ priv fn trigger_volcano_eruption(mut meta: [u32], mut grid: [f32], mut agents: [
             agents[ab + A_STATE] = ST_AIRBORNE
             agents[ab + A_ALIVE] = 1.0f32 + 0.45f32
         }
+    }
+    if kills > 0u32 {
+        meta[M_ZAPPED] = meta[M_ZAPPED] + kills
+        meta[M_DIRECT_TOT] = meta[M_DIRECT_TOT] + kills
+        meta[M_POPS_TICK] = meta[M_POPS_TICK] + kills
+        meta[M_ALIVE] = if meta[M_ALIVE] >= kills { meta[M_ALIVE] - kills } else { 0u32 }
     }
     emit_combo(mut meta, COMBO_VOLCANO, 32.0f32, 32.0f32)
 }
@@ -546,11 +562,12 @@ pub fn apply_power(
         if infuse_nearby_vortices(mut meta, px, py, VELEM_LIGHTNING, 150.0f32) > 0u32 {
             emit_combo(mut meta, COMBO_STORMNADO, px, py)
         }
-        // Combo 2: Lightning on a Tiki Party Bonfire -> ELECTRIC TIKI RAVE!
+        // Combo 2: Lightning on a non-electrified Tiki Party Bonfire -> ELECTRIC TIKI RAVE (once per party)!
         let rave_hit = false
         for pk in 0..MAX_PARTIES {
             let pb = M_PARTY_BASE + pk * 3
-            if (meta[pb] & 0xfffu32) > 0u32 {
+            let raw_p = meta[pb]
+            if (raw_p & 0xfffu32) > 0u32 && (raw_p & 0x1000u32) == 0u32 {
                 let ptx = meta[pb + 1].to_f32() * 0.01f32
                 let pty = meta[pb + 2].to_f32() * 0.01f32
                 let pdx = ptx - px
@@ -583,7 +600,7 @@ pub fn apply_power(
                 let dy = agents[ab + A_Y] - py
                 let d2 = dx * dx + dy * dy
                 let is_ice = agents[ab + A_STATE] == ST_FROZEN
-                if d2 < 14.0f32 || (is_ice && d2 < 110.0f32) {
+                if d2 < 14.0f32 || (is_ice && d2 < 74.0f32) {
                     agents[ab + A_ALIVE] = 0.0f32
                     agents[ab + A_STATE] = ST_JUST_POPPED
                     zaps += 1u32
@@ -617,6 +634,18 @@ pub fn apply_power(
         if infuse_nearby_vortices(mut meta, px, py, VELEM_FIRE, 180.0f32) > 0u32 {
             emit_combo(mut meta, COMBO_FIRENADO, px, py)
         }
+        // Combo: Meteor feeding an active Black Hole -> PLASMA COLLAPSE!
+        let bh_raw_m = meta[M_BH_TIMER]
+        if (bh_raw_m & 0x1ffu32) > 0u32 {
+            let bhx = meta[M_BH_X100].to_f32() * 0.01f32
+            let bhy = meta[M_BH_Y100].to_f32() * 0.01f32
+            let bdx = px - bhx
+            let bdy = py - bhy
+            if bdx * bdx + bdy * bdy < 110.0f32 && ((bh_raw_m >> 9u32) & 0x7u32) != 1u32 {
+                meta[M_BH_TIMER] = (1u32 << 9u32) | (bh_raw_m & 0x1ffu32)
+                emit_combo(mut meta, COMBO_PLASMA_COLLAPSE, bhx, bhy)
+            }
+        }
         // Blazing 3D meteor carves a compact crater (keeping ground dry so blood splatters stay visible!)
         for gy in 0..GRID_H {
             for gx in 0..GRID_W {
@@ -646,7 +675,7 @@ pub fn apply_power(
             let dy = agents[ab + A_Y] - py
             let d2 = dx * dx + dy * dy
             let is_ice = agents[ab + A_STATE] == ST_FROZEN
-            if d2 < 20.0f32 || (is_ice && d2 < 150.0f32) {
+            if d2 < 20.0f32 || (is_ice && d2 < 130.0f32) {
                 agents[ab + A_ALIVE] = 0.0f32
                 agents[ab + A_STATE] = ST_JUST_POPPED
                 pops += 1u32
@@ -680,13 +709,16 @@ pub fn apply_power(
         if froze_tornado {
             emit_combo(mut meta, COMBO_BLIZZARDNADO, px, py)
         }
-        // Tropical Blizzard: erupts 3D ice spires, quenches wildfire steam, & freezes villagers!
+        // Tropical Blizzard: massive permafrost zone, flash-freezes ground zero,
+        // shatters already-frozen villagers, and thermal-shocks burning ones!
         let quenched: u32 = 0u32
+        let pops: u32 = 0u32
+        let shatters: u32 = 0u32
         for gy in 0..GRID_H {
             for gx in 0..GRID_W {
                 let dx = (gx.to_f32() + 0.5f32) - px
                 let dy = (gy.to_f32() + 0.5f32) - py
-                if dx * dx + dy * dy < 68.0f32 {
+                if dx * dx + dy * dy < 82.0f32 {
                     let idx = (gy * GRID_W + gx) * CELL_STRIDE
                     if grid[idx + G_HEIGHT] > SEA_LEVEL {
                         if grid[idx + G_FX] > 0.2f32 { quenched += 1u32 }
@@ -700,19 +732,34 @@ pub fn apply_power(
             if agents[ab + A_ALIVE] <= 0.0f32 { continue }
             let dx = agents[ab + A_X] - px
             let dy = agents[ab + A_Y] - py
-            if dx * dx + dy * dy < 92.0f32 {
-                if agents[ab + A_STATE] == ST_ON_FIRE {
+            let d2 = dx * dx + dy * dy
+            if d2 < 80.0f32 {
+                let st_cur = agents[ab + A_STATE]
+                if st_cur == ST_ON_FIRE {
+                    // Thermal Shock: freezing burning villagers shatters them in scalding steam!
+                    agents[ab + A_ALIVE] = 0.0f32
+                    agents[ab + A_STATE] = ST_JUST_POPPED
                     quenched += 1u32
-                    agents[ab + A_STATE] = ST_CHILL
+                    pops += 1u32
+                } else if (st_cur == ST_FROZEN && d2 < 54.0f32) || d2 < 10.0f32 {
+                    // Glacial core flash-freeze or double-freeze shatter!
+                    agents[ab + A_ALIVE] = 0.0f32
+                    agents[ab + A_STATE] = ST_JUST_POPPED
+                    pops += 1u32
+                    if st_cur == ST_FROZEN { shatters += 1u32 }
                 } else {
                     agents[ab + A_STATE] = ST_FROZEN
+                    agents[ab + A_ALIVE] = 1.0f32
+                    agents[ab + A_VX] = 0.0f32
+                    agents[ab + A_VY] = 0.0f32
                 }
-                agents[ab + A_ALIVE] = 1.0f32
-                agents[ab + A_VX] = 0.0f32
-                agents[ab + A_VY] = 0.0f32
             }
         }
-        if !froze_tornado && quenched >= 6u32 {
+        meta[M_ZAPPED] = meta[M_ZAPPED] + pops
+        meta[M_DIRECT_TOT] = meta[M_DIRECT_TOT] + pops
+        if shatters >= 8u32 {
+            emit_combo(mut meta, COMBO_ICE_SHATTER, px, py)
+        } else if !froze_tornado && quenched >= 6u32 {
             emit_combo(mut meta, COMBO_STEAM_QUENCH, px, py)
         }
     } else if power_id == PWR_VORTEX {
@@ -766,12 +813,15 @@ pub fn apply_power(
         if infuse_nearby_vortices(mut meta, px, py, VELEM_FIRE, 165.0f32) > 0u32 {
             emit_combo(mut meta, COMBO_FIRENADO, px, py)
         }
-        // Wildfire! Sets hills and islanders ablaze (and melts frozen villagers into dancing warmth!)
+        // Raging Wildfire: wider inferno, incinerates ground zero, thermal-shocks frozen crowds,
+        // and sets hills + villagers ablaze to spread fire across the island!
+        let pops: u32 = 0u32
+        let shocks: u32 = 0u32
         for gy in 0..GRID_H {
             for gx in 0..GRID_W {
                 let dx = (gx.to_f32() + 0.5f32) - px
                 let dy = (gy.to_f32() + 0.5f32) - py
-                if dx * dx + dy * dy < 44.0f32 {
+                if dx * dx + dy * dy < 48.0f32 {
                     let idx = (gy * GRID_W + gx) * CELL_STRIDE
                     if grid[idx + G_HEIGHT] > SEA_LEVEL {
                         grid[idx + G_FX] = 1.0f32
@@ -788,11 +838,223 @@ pub fn apply_power(
             let dx = agents[ab + A_X] - px
             let dy = agents[ab + A_Y] - py
             let d2 = dx * dx + dy * dy
-            if d2 < 52.0f32 {
+            if d2 < 84.0f32 {
+                if agents[ab + A_STATE] == ST_FROZEN {
+                    // Thermal Shock: torching frozen villagers bursts them in scalding steam!
+                    agents[ab + A_ALIVE] = 0.0f32
+                    agents[ab + A_STATE] = ST_JUST_POPPED
+                    pops += 1u32
+                    shocks += 1u32
+                } else if d2 < 9.0f32 {
+                    // Instant incineration at ground zero of the firestorm
+                    agents[ab + A_ALIVE] = 0.0f32
+                    agents[ab + A_STATE] = ST_JUST_POPPED
+                    pops += 1u32
+                } else if d2 < 58.0f32 {
+                    agents[ab + A_STATE] = ST_ON_FIRE
+                }
+            }
+        }
+        meta[M_ZAPPED] = meta[M_ZAPPED] + pops
+        meta[M_DIRECT_TOT] = meta[M_DIRECT_TOT] + pops
+        if shocks >= 6u32 {
+            emit_combo(mut meta, COMBO_STEAM_QUENCH, px, py)
+        }
+        // Combo: Fire straight into the Volcano Caldera -> VOLCANO ERUPTION!
+        let vdx = px - 32.0f32
+        let vdy = py - 32.0f32
+        if vdx * vdx + vdy * vdy < 56.0f32 {
+            trigger_volcano_eruption(mut meta, mut grid, mut agents, n)
+        }
+        // Combo: Fire feeding an active Black Hole -> PLASMA COLLAPSE!
+        let bh_raw_f = meta[M_BH_TIMER]
+        if (bh_raw_f & 0x1ffu32) > 0u32 {
+            let bhx = meta[M_BH_X100].to_f32() * 0.01f32
+            let bhy = meta[M_BH_Y100].to_f32() * 0.01f32
+            let bdx = px - bhx
+            let bdy = py - bhy
+            if bdx * bdx + bdy * bdy < 110.0f32 && ((bh_raw_f >> 9u32) & 0x7u32) != 1u32 {
+                meta[M_BH_TIMER] = (1u32 << 9u32) | (bh_raw_f & 0x1ffu32)
+                emit_combo(mut meta, COMBO_PLASMA_COLLAPSE, bhx, bhy)
+            }
+        }
+    } else if power_id == PWR_BLACKHOLE {
+        // Only 1 active Black Hole at a time: recasting moves it without triggering implosion
+        // (anti-spam balance — forces smart positioning & combo follow-ups!).
+        let bh_elem: u32 = 0u32
+        let cgx = clamp_u64(px.to_i64(), 1, 62)
+        let cgy = clamp_u64(py.to_i64(), 1, 62)
+        if grid[(cgy * GRID_W + cgx) * CELL_STRIDE + G_FX] > 0.25f32 {
+            bh_elem = 1u32
+            emit_combo(mut meta, COMBO_PLASMA_COLLAPSE, px, py)
+        }
+        meta[M_BH_TIMER] = (bh_elem << 9u32) | 78u32
+        meta[M_BH_X100] = (px * 100.0f32).to_i64().to_u32()
+        meta[M_BH_Y100] = (py * 100.0f32).to_i64().to_u32()
+    } else if power_id == PWR_DEATHRAY {
+        // Orbital Plasma Death Ray: sears a focused core, shatters frozen targets, carves a fiery
+        // scorch patch, bends through Black Holes, and REFRACTS through Tornadoes into 5 prism rays!
+        let kills: u32 = 0u32
+        let shatters: u32 = 0u32
+
+        // Ground scorch patch under the orbital beam
+        for gy in 0..GRID_H {
+            for gx in 0..GRID_W {
+                let dx = (gx.to_f32() + 0.5f32) - px
+                let dy = (gy.to_f32() + 0.5f32) - py
+                if dx * dx + dy * dy < 13.0f32 {
+                    let idx = (gy * GRID_W + gx) * CELL_STRIDE
+                    if grid[idx + G_HEIGHT] > SEA_LEVEL {
+                        grid[idx + G_FX] = 0.85f32
+                        if grid[idx + G_BLDG] == 1.0f32 || grid[idx + G_BLDG] == 2.0f32 {
+                            grid[idx + G_BLDG] = 0.0f32
+                        }
+                    }
+                }
+            }
+        }
+
+        // Core vaporization + frozen thermal shatter
+        for i in 0..n {
+            let ab = i * AGENT_STRIDE
+            if agents[ab + A_ALIVE] <= 0.0f32 { continue }
+            let dx = agents[ab + A_X] - px
+            let dy = agents[ab + A_Y] - py
+            let d2 = dx * dx + dy * dy
+            let is_ice = agents[ab + A_STATE] == ST_FROZEN
+            if d2 < 12.5f32 || (is_ice && d2 < 64.0f32) {
+                agents[ab + A_ALIVE] = 0.0f32
+                agents[ab + A_STATE] = ST_JUST_POPPED
+                kills += 1u32
+                if is_ice { shatters += 1u32 }
+            } else if d2 < 30.0f32 {
                 agents[ab + A_STATE] = ST_ON_FIRE
             }
         }
-        // Combo: Fire straight into the Volcano Caldera -> VOLCANO ERUPTION!
+
+        // Combo 1: Death Ray + Tornado -> PRISM REFRACTION (5 blazing star-rays across the island!)
+        let refracted: u32 = 0u32
+        for k in 0..MAX_VORTICES {
+            if refracted >= 3u32 { break }
+            let vb = M_VORTEX_BASE + k * 3
+            let raw_v = meta[vb]
+            let vt = raw_v & 0x1ffu32
+            if vt == 0u32 { continue }
+            let tx100 = meta[vb + 1]
+            let ty100 = meta[vb + 2]
+            let tx = tx100.to_f32() * 0.01f32
+            let ty = ty100.to_f32() * 0.01f32
+            let tdx = tx - px
+            let tdy = ty - py
+            if tdx * tdx + tdy * tdy < 120.0f32 {
+                refracted += 1u32
+                let base_ang = ((tx100 * 19u32 + ty100 * 31u32) & 1023u32).to_f32() * (6.2831853f32 / 1024.0f32)
+                // Precompute 5 unit ray directions spaced 72 deg apart
+                let rdx: [f32; 5] = [0.0f32; 5]
+                let rdy: [f32; 5] = [0.0f32; 5]
+                for b in 0..5u64 {
+                    let ang = base_ang + b.to_f32() * 1.256637f32
+                    let ca = std.f32.cos(ang)
+                    let sa = std.f32.sin(ang)
+                    rdx[b] = ca
+                    rdy[b] = sa
+                    // Carve fiery scorch streaks along each refracted beam
+                    for s in 1..15u64 {
+                        let dist = s.to_f32() * 1.5f32
+                        let sgx = clamp_u64((tx + ca * dist).to_i64(), 1, 62)
+                        let sgy = clamp_u64((ty + sa * dist).to_i64(), 1, 62)
+                        let sidx = (sgy * GRID_W + sgx) * CELL_STRIDE
+                        if grid[sidx + G_HEIGHT] > SEA_LEVEL {
+                            grid[sidx + G_FX] = 0.78f32
+                        }
+                    }
+                }
+                // Slice through every villager along all 5 refracted beams (length 22 tiles)!
+                for i in 0..n {
+                    let ab = i * AGENT_STRIDE
+                    if agents[ab + A_ALIVE] <= 0.0f32 { continue }
+                    let ox = agents[ab + A_X] - tx
+                    let oy = agents[ab + A_Y] - ty
+                    if ox * ox + oy * oy > 520.0f32 { continue }
+                    let half_w = if agents[ab + A_STATE] == ST_FROZEN { 2.3f32 } else { 1.45f32 }
+                    for b in 0..5u64 {
+                        let proj = ox * rdx[b] + oy * rdy[b]
+                        if proj > 0.4f32 && proj < 22.0f32 {
+                            let perp = ox * rdy[b] - oy * rdx[b]
+                            if perp > -half_w && perp < half_w {
+                                agents[ab + A_ALIVE] = 0.0f32
+                                agents[ab + A_STATE] = ST_JUST_POPPED
+                                kills += 1u32
+                                break
+                            }
+                        }
+                    }
+                }
+                // Drain tornado timer so Prism Beam supercharges & burns it out in ~4-5 casts
+                let new_vt = if vt > 42u32 { vt - 42u32 } else { 0u32 }
+                meta[vb] = if new_vt == 0u32 { 0u32 } else { (raw_v & 0xffff_fe00u32) | new_vt }
+                emit_combo(mut meta, COMBO_PRISM_BEAM, tx, ty)
+            }
+        }
+        if refracted > 0u32 {
+            let max_vt: u32 = 0u32
+            let max_vx: u32 = 0u32
+            let max_vy: u32 = 0u32
+            for k in 0..MAX_VORTICES {
+                let vb = M_VORTEX_BASE + k * 3
+                let kt = meta[vb] & 0x1ffu32
+                if kt > 0u32 && kt >= max_vt {
+                    max_vt = kt
+                    max_vx = meta[vb + 1]
+                    max_vy = meta[vb + 2]
+                }
+            }
+            meta[M_VORTEX_TIMER] = max_vt
+            if max_vt > 0u32 {
+                meta[M_VORTEX_X100] = max_vx
+                meta[M_VORTEX_Y100] = max_vy
+            }
+        }
+
+        // Combo 2: Death Ray + Black Hole -> GRAVITY LENS DETONATION!
+        let bh_raw_d = meta[M_BH_TIMER]
+        if (bh_raw_d & 0x1ffu32) > 0u32 {
+            let bhx = meta[M_BH_X100].to_f32() * 0.01f32
+            let bhy = meta[M_BH_Y100].to_f32() * 0.01f32
+            let bdx = px - bhx
+            let bdy = py - bhy
+            if bdx * bdx + bdy * bdy < 64.0f32 {
+                // Immediately detonate the singularity in a superheated lens collapse!
+                meta[M_BH_TIMER] = 0u32
+                for i in 0..n {
+                    let ab = i * AGENT_STRIDE
+                    if agents[ab + A_ALIVE] <= 0.0f32 { continue }
+                    let dx = agents[ab + A_X] - bhx
+                    let dy = agents[ab + A_Y] - bhy
+                    let d2 = dx * dx + dy * dy
+                    if d2 < 48.0f32 {
+                        agents[ab + A_ALIVE] = 0.0f32
+                        agents[ab + A_STATE] = ST_JUST_POPPED
+                        kills += 1u32
+                    } else if d2 < 120.0f32 {
+                        let dist = std.f32.sqrt(d2 + 0.1f32)
+                        let inv = 1.0f32 / dist
+                        agents[ab + A_VX] = dx * inv * 0.62f32
+                        agents[ab + A_VY] = dy * inv * 0.62f32
+                        agents[ab + A_STATE] = ST_AIRBORNE
+                        agents[ab + A_ALIVE] = 1.0f32 + 0.18f32
+                    }
+                }
+                emit_combo(mut meta, COMBO_GRAVITY_LENS, bhx, bhy)
+            }
+        }
+
+        meta[M_ZAPPED] = meta[M_ZAPPED] + kills
+        meta[M_DIRECT_TOT] = meta[M_DIRECT_TOT] + kills
+        if refracted == 0u32 && shatters >= 8u32 {
+            emit_combo(mut meta, COMBO_ICE_SHATTER, px, py)
+        }
+        // Combo 3: Death Ray straight into Volcano Caldera -> VOLCANO ERUPTION!
         let vdx = px - 32.0f32
         let vdy = py - 32.0f32
         if vdx * vdx + vdy * vdy < 56.0f32 {
@@ -970,7 +1232,18 @@ pub fn step_world(
         meta[M_PARTY_X100] = (p_x * 100.0f32).to_i64().to_u32()
         meta[M_PARTY_Y100] = (p_y * 100.0f32).to_i64().to_u32()
     }
-    meta[M_FEAR_TIMER] = 0u32
+    // ── 0.8 Active Black Hole Singularity Timer ─────────────────────────────
+    let bh_raw = meta[M_BH_TIMER]
+    let bh_t = bh_raw & 0x1ffu32
+    let bh_elem = (bh_raw >> 9u32) & 0x7u32
+    let bh_active = bh_t > 0u32
+    let bh_implode = bh_t == 1u32
+    let bh_x = meta[M_BH_X100].to_f32() * 0.01f32
+    let bh_y = meta[M_BH_Y100].to_f32() * 0.01f32
+    if bh_active {
+        let next_bh = bh_t - 1u32
+        meta[M_BH_TIMER] = if next_bh == 0u32 { 0u32 } else { (bh_elem << 9u32) | next_bh }
+    }
 
     // ── 1. Cellular Island Pass (Fire spread & fade, Ice thaw) ──────────────
     let cnt_burning: u32 = 0u32
@@ -987,7 +1260,7 @@ pub fn step_world(
                 if spread_now {
                     let (r1, u) = rng_f32(rng)
                     rng = r1
-                    let nf = fx - 0.052f32
+                    let nf = fx - 0.038f32
                     if nf <= 0.02f32 {
                         grid[idx + G_FX] = 0.0f32
                     } else {
@@ -998,7 +1271,7 @@ pub fn step_world(
                         let nidx = (ny * GRID_W + nx) * CELL_STRIDE
                         if grid[nidx + G_HEIGHT] > SEA_LEVEL && grid[nidx + G_FX] <= 0.0f32 {
                             let nb = grid[nidx + G_BLDG]
-                            let ch = if nb == 1.0f32 || nb == 2.0f32 { 0.26f32 } else { 0.055f32 }
+                            let ch = if nb == 1.0f32 || nb == 2.0f32 { 0.30f32 } else { 0.082f32 }
                             if u < ch {
                                 grid[nidx + G_FX] = 0.88f32
                                 if nb == 1.0f32 || nb == 2.0f32 { grid[nidx + G_BLDG] = 0.0f32 }
@@ -1009,7 +1282,7 @@ pub fn step_world(
             } else if fx < -0.02f32 {
                 cnt_frozen += 1u32
                 if spread_now {
-                    let nf = fx + 0.018f32
+                    let nf = fx + 0.015f32
                     grid[idx + G_FX] = if nf >= -0.02f32 { 0.0f32 } else { nf }
                 }
             }
@@ -1017,12 +1290,14 @@ pub fn step_world(
     }
 
     // ── 2. Step All 10,000 Playful 3D Islanders! ────────────────────────────
+    let prev_alive: u32 = meta[M_ALIVE]
     let cnt_alive: u32 = 0u32
     let cnt_dancing: u32 = 0u32
     let cnt_panicking: u32 = 0u32
     let cnt_swimming: u32 = 0u32
     let cnt_frozen_p: u32 = 0u32
     let cnt_pops_tick: u32 = 0u32
+    let cnt_direct_tick: u32 = 0u32
     let cnt_drowned_tick: u32 = 0u32
     let cnt_burned_tick: u32 = 0u32
     let cohort: u64 = (tick & 3u32).to_u64()
@@ -1053,7 +1328,7 @@ pub fn step_world(
         let c_fx = grid[cell + G_FX]
 
         // 1. All active 3D Tornadoes suck up, swirl inside the tapered funnel, & fling islanders!
-        if v_active {
+        if v_active && st != ST_FROZEN {
             let caught_in_vortex = false
             for vk in 0..v_cnt {
                 let vdx = ax - vx_arr[vk]
@@ -1105,6 +1380,20 @@ pub fn step_world(
                             caught_in_vortex = true
                             break
                         }
+                        if ve == VELEM_ICE {
+                            // Blizzardnado ejects frozen ice pops instead of flinging them unfrozen!
+                            ax = clamp_f(ax + rx * 1.4f32, 1.5f32, 62.5f32)
+                            ay = clamp_f(ay + ry * 1.4f32, 1.5f32, 62.5f32)
+                            agents[ab + A_X] = ax
+                            agents[ab + A_Y] = ay
+                            agents[ab + A_VX] = 0.0f32
+                            agents[ab + A_VY] = 0.0f32
+                            agents[ab + A_ALIVE] = 1.0f32
+                            agents[ab + A_STATE] = ST_FROZEN
+                            cnt_frozen_p += 1u32
+                            caught_in_vortex = true
+                            break
+                        }
                         // Spit sideways/outward directly from the funnel body so they arc smoothly down!
                         let super_mult = if ve == VELEM_LIGHTNING { 1.28f32 } else { 1.0f32 }
                         let fling_spd = (0.36f32 + vu2 * 0.30f32) * super_mult
@@ -1148,10 +1437,73 @@ pub fn step_world(
             if caught_in_vortex { continue }
         }
 
-        // 2. Frozen solid into an ice pop
+        // 1.5 Active Black Hole Singularity: spirals crowds violently inward, then implodes!
+        if bh_active && st != ST_FROZEN {
+            let bdx = bh_x - ax
+            let bdy = bh_y - ay
+            let bd2 = bdx * bdx + bdy * bdy
+            if bh_implode {
+                let crush_r2 = if bh_elem == 1u32 { 22.0f32 } else { 9.0f32 }
+                if bd2 < crush_r2 {
+                    agents[ab + A_ALIVE] = 0.0f32
+                    agents[ab + A_STATE] = ST_JUST_POPPED
+                    cnt_pops_tick += 1u32
+                    cnt_direct_tick += 1u32
+                    cnt_alive -= 1u32
+                    continue
+                } else if bd2 < 64.0f32 {
+                    let dist = std.f32.sqrt(bd2 + 0.1f32)
+                    let inv = 1.0f32 / dist
+                    agents[ab + A_VX] = -bdx * inv * 0.42f32
+                    agents[ab + A_VY] = -bdy * inv * 0.42f32
+                    agents[ab + A_STATE] = if bh_elem == 1u32 { ST_ON_FIRE } else { ST_AIRBORNE }
+                    agents[ab + A_ALIVE] = if bh_elem == 1u32 { 1.0f32 } else { 1.0f32 + 0.12f32 }
+                    continue
+                }
+            } else if bd2 < 156.0f32 {
+                cnt_panicking += 1u32
+                let dist = std.f32.sqrt(bd2 + 0.25f32)
+                let inv = 1.0f32 / dist
+                let rx = bdx * inv
+                let ry = bdy * inv
+                // Strong inward pull + swirling orbital accretion ring (keeps crowd bunched for combos!)
+                let prox = clamp_f(1.0f32 - dist / 12.5f32, 0.0f32, 1.0f32)
+                let pull = if dist > 2.5f32 { 0.14f32 + prox * 0.22f32 } else { -0.05f32 }
+                let swirl = 0.20f32 + prox * 0.24f32
+                vx = vx * 0.68f32 + (rx * pull - ry * swirl) * 0.32f32
+                vy = vy * 0.68f32 + (ry * pull + rx * swirl) * 0.32f32
+                let nx = clamp_f(ax + vx, 2.5f32, 61.5f32)
+                let ny = clamp_f(ay + vy, 2.5f32, 61.5f32)
+                agents[ab + A_X] = nx
+                agents[ab + A_Y] = ny
+                agents[ab + A_VX] = vx
+                agents[ab + A_VY] = vy
+                if bh_elem == 1u32 && bd2 < 32.0f32 {
+                    agents[ab + A_STATE] = ST_ON_FIRE
+                } else if st != ST_ON_FIRE {
+                    agents[ab + A_STATE] = ST_PANIC
+                }
+                agents[ab + A_ALIVE] = 1.0f32 + prox * 1.1f32
+                continue
+            }
+        }
+
+        // 2. Frozen solid into an ice pop — deep permafrost causes lethal frostbite/shatter!
         if st == ST_FROZEN {
             cnt_frozen_p += 1u32
-            if c_fx >= -0.05f32 && ((i & 3) == cohort) {
+            if c_fx < -0.15f32 && ((i & 7) == (tick & 7u32).to_u64()) {
+                let (r1, u) = rng_f32(rng)
+                rng = r1
+                if u < 0.030f32 {
+                    agents[ab + A_ALIVE] = 0.0f32
+                    agents[ab + A_STATE] = ST_JUST_POPPED
+                    cnt_pops_tick += 1u32
+                    cnt_direct_tick += 1u32
+                    cnt_alive -= 1u32
+                    cnt_frozen_p -= 1u32
+                    continue
+                }
+            } else if c_fx >= -0.05f32 && ((i & 3) == cohort) {
                 let (r1, u) = rng_f32(rng)
                 rng = r1
                 if u < 0.08f32 { st = ST_CHILL }
@@ -1208,6 +1560,19 @@ pub fn step_world(
             continue
         }
 
+        // 3.5 Deep permafrost freezes passing land islanders into shatterable ice pops!
+        if c_fx < -0.55f32 && st != ST_SWIM && c_h > SEA_LEVEL && ((i & 3) == cohort) {
+            let (r1, u) = rng_f32(rng)
+            rng = r1
+            if u < 0.13f32 {
+                agents[ab + A_STATE] = ST_FROZEN
+                agents[ab + A_VX] = 0.0f32
+                agents[ab + A_VY] = 0.0f32
+                cnt_frozen_p += 1u32
+                continue
+            }
+        }
+
         // 4. Stepped into wildfire -> catch fire & sprint wildly for the ocean!
         if c_fx > 0.22f32 && st != ST_ON_FIRE {
             st = ST_ON_FIRE
@@ -1219,11 +1584,11 @@ pub fn step_world(
             if c_h <= SEA_LEVEL + 0.025f32 {
                 st = ST_SWIM
             } else {
-                // Chance to burn out or pop comically if far from the sea
+                // Burning villagers gradually burn up
                 if (i & 7) == (tick & 7u32).to_u64() {
                     let (r1, u) = rng_f32(rng)
                     rng = r1
-                    if u < 0.032f32 {
+                    if u < 0.068f32 {
                         agents[ab + A_ALIVE] = 0.0f32
                         agents[ab + A_STATE] = ST_JUST_POPPED
                         cnt_pops_tick += 1u32
@@ -1265,7 +1630,8 @@ pub fn step_world(
             if run_started && (i & 7) == (tick & 7u32).to_u64() {
                 let (r1, u) = rng_f32(rng)
                 rng = r1
-                let drown_p = if c_h < 0.22f32 { 0.06f32 } else { 0.008f32 }
+                let shallow_p = if prev_alive <= 50u32 { 0.045f32 } else { 0.008f32 }
+                let drown_p = if c_h < 0.22f32 { 0.06f32 } else { shallow_p }
                 if u < drown_p {
                     agents[ab + A_ALIVE] = 0.0f32
                     agents[ab + A_STATE] = ST_JUST_POPPED
@@ -1482,6 +1848,7 @@ pub fn step_world(
     meta[M_FROZEN_POPS] = cnt_frozen_p
     meta[M_SPLASHES] = cnt_panicking + cnt_dancing
     meta[M_ZAPPED] = meta[M_ZAPPED] + cnt_pops_tick
+    meta[M_DIRECT_TOT] = meta[M_DIRECT_TOT] + cnt_direct_tick
     meta[M_DROWNED_TOT] = meta[M_DROWNED_TOT] + cnt_drowned_tick
     meta[M_BURNED_TOT] = meta[M_BURNED_TOT] + cnt_burned_tick
     meta[M_BURNING] = cnt_burning
@@ -1630,4 +1997,58 @@ test "pocket god elemental combos firenado stormnado blizzardnado and volcano" {
     // Meteor on Volcano (32, 32) -> VOLCANO ERUPTION
     let _ = apply_power(mut m, mut g, mut a, PWR_METEOR, 0u32, 32.0f32, 32.0f32)
     assert (m[M_COMBO_EVENT] & 0xffu32) == COMBO_VOLCANO
+}
+
+test "blizzardnado freezes prism beam drains tornado and volcano kills inner ring" {
+    let m: [u32; 512] = [0u32; 512]
+    let g: [f32; 16384] = [0.0f32; 16384]
+    let a: [f32; 3200] = [0.0f32; 3200]
+
+    assert init_world(mut m, mut g, mut a, 400u32, 7331u32) == 1u32
+
+    // Blizzardnado eject & permafrost trail should freeze islanders
+    let _ = apply_power(mut m, mut g, mut a, PWR_VORTEX, 0u32, 18.0f32, 18.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_FREEZE, 0u32, 18.0f32, 18.0f32)
+    let saw_frozen = false
+    for _ in 0..80u64 {
+        let _ = step_world(mut m, mut g, mut a)
+        if m[M_FROZEN_POPS] > 0u32 { saw_frozen = true }
+    }
+    assert saw_frozen
+    assert m[M_ZAPPED] == m[M_DIRECT_TOT] + m[M_DROWNED_TOT] + m[M_BURNED_TOT]
+
+    // Prism beam drains tornado timer by 42 ticks per hit until cleared
+    let _ = apply_power(mut m, mut g, mut a, PWR_RESET, 0u32, 32.0f32, 32.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_VORTEX, 0u32, 20.0f32, 20.0f32)
+    let vt0 = m[M_VORTEX_BASE] & 0x1ffu32
+    assert vt0 == 175u32
+    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
+    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 133u32
+    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
+    assert m[M_VORTEX_BASE] == 0u32
+    assert m[M_VORTEX_TIMER] == 0u32
+    assert m[M_ZAPPED] == m[M_DIRECT_TOT] + m[M_DROWNED_TOT] + m[M_BURNED_TOT]
+
+    // Volcano eruption kills inner caldera ring and preserves tallies
+    let _ = apply_power(mut m, mut g, mut a, PWR_RESET, 0u32, 32.0f32, 32.0f32)
+    // Place one agent inside inner caldera ring (d2 = 64 < 100, outside firestorm d2 < 58) and one in outer fling ring (d2 = 144)
+    a[A_X] = 40.0f32
+    a[A_Y] = 32.0f32
+    a[A_ALIVE] = 1.0f32
+    a[A_STATE] = ST_CHILL
+    a[AGENT_STRIDE + A_X] = 44.0f32
+    a[AGENT_STRIDE + A_Y] = 32.0f32
+    a[AGENT_STRIDE + A_ALIVE] = 1.0f32
+    a[AGENT_STRIDE + A_STATE] = ST_CHILL
+    let _ = apply_power(mut m, mut g, mut a, PWR_FIRESTORM, 0u32, 32.0f32, 32.0f32)
+    assert (m[M_COMBO_EVENT] & 0xffu32) == COMBO_VOLCANO
+    assert a[A_ALIVE] == 0.0f32
+    assert a[AGENT_STRIDE + A_STATE] == ST_AIRBORNE
+    assert m[M_DIRECT_TOT] > 0u32
+    assert m[M_POPS_TICK] == m[M_ZAPPED]
+    assert m[M_ALIVE] + m[M_ZAPPED] == 400u32
+    assert m[M_ZAPPED] == m[M_DIRECT_TOT] + m[M_DROWNED_TOT] + m[M_BURNED_TOT]
 }

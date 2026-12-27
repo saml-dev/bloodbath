@@ -34,16 +34,16 @@ const NUM_AGENTS = 10000;
 const AGENTS_LEN = NUM_AGENTS * 8;
 const ALLOC_ALIGN = 16;
 
-export const MAX_REPLAY_MOVES = 600;
-export const MAX_REPLAY_JSON_BYTES = 14000;
+export const MAX_REPLAY_MOVES = 1200;
+export const MAX_REPLAY_JSON_BYTES = 28000;
 export const MAX_REPLAY_IDLE_TICKS = 900; // 30s max idle fast-forward
 export const MAX_REPLAY_TICK = 9000; // 5 min max verified run duration
 const MAX_POST_MOVE_TICKS = 900; // 30s max coast after final move
 const MAX_VERIFY_WALL_MS = 2500; // hard safety cap against pathological inputs
-const MAX_PLAYER_CASTS_PER_TICK = 2;
-const MAX_PLAYER_CASTS_PER_SEC = 14; // sliding 30-tick (1s) window
+const MAX_PLAYER_CASTS_PER_TICK = 4;
+const MAX_PLAYER_CASTS_PER_SEC = 24; // sliding 30-tick (1s) window
 const MAX_VOLCANO_BOMBS = 5;
-const ALLOWED_REPLAY_POWERS = new Set([2, 3, 4, 5, 6, 7]);
+const ALLOWED_REPLAY_POWERS = new Set([2, 3, 4, 5, 6, 7, 9, 10]);
 const MIN_TIME_MS = 1200;
 
 export function parseAndSanitizeReplay(raw: unknown): { replay: CleanReplay; json: string } | null {

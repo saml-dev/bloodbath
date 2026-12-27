@@ -289,6 +289,583 @@ function createProgram(gl, vsSrc, fsSrc) {
   return program;
 }
 
+// Preloaded final-shot pass: cohesive Voronoi-webbed 3D liquid blood splash
+// membranes (inspired by high-speed fluid crown splashes) + delicate rim
+// droplets, terrain-following pressure wave, and soft crimson mist.
+const SIDES = 10, BANDS = 10;
+const DROP_COUNT = 64, WAVE_SEGMENTS = 144;
+const SHEET_SEGS = 84, SHEET_RINGS = 22, SHEET_LAYERS = 3;
+const GRAVITY = 112;
+
+const BURST_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec4 aPos; // xyz, radius (or signed distance across the wave, or sheet phi/v/layer)
+layout(location=1) in vec4 aMotion; // velocity, trail duration
+layout(location=2) in vec4 aShape; // tint/seed, flattening, terrain slope xz
+layout(location=3) in vec4 aSurface; // cos(phi), sin(phi), cos(theta), sin(theta)
+uniform mat4 uVP;
+uniform vec3 uOrigin, uRight, uUp;
+uniform float uAge;
+uniform highp int uMode;
+out vec3 vWorld, vNormal;
+out vec2 vUV;
+
+float crownProfile(float phi, float layer) {
+  float p = phi + layer * 1.93;
+  return 1.0
+    + 0.25 * sin(4.0 * p + 0.5)
+    + 0.18 * cos(7.0 * p - 1.2)
+    + 0.12 * sin(11.0 * p + 2.1)
+    + 0.07 * cos(16.0 * p - 0.8);
+}
+
+vec3 evalSheet(float phi, float v, float layer) {
+  // Smooth slow-mo fluid splash bloom over uAge in [0..0.24]
+  float bloom = 1.0 - exp(-11.0 * uAge);
+  float c = crownProfile(phi, layer);
+  // 3 asymmetrical nested liquid splash curtains:
+  // 0 = wide sweeping outer crown, 1 = tall asymmetrical surging sheet, 2 = turbulent inner plume
+  float maxR = layer < 0.5 ? 2.65 : (layer < 1.5 ? 2.05 : 1.38);
+  float maxH = layer < 0.5 ? 1.55 : (layer < 1.5 ? 2.25 : 2.55);
+  float curl = layer < 0.5 ? 2.48 : (layer < 1.5 ? 2.18 : 1.92);
+  float tiltX = layer < 0.5 ? 0.12 : (layer < 1.5 ? -0.22 : 0.16);
+  float tiltZ = layer < 0.5 ? -0.10 : (layer < 1.5 ? 0.18 : -0.14);
+
+  // Flowing fluid waves & billowing folds rippling across the liquid sheet
+  float waveA = 0.11 * bloom * v * sin(v * 8.5 - uAge * 24.0 + 3.0 * phi + layer * 2.3);
+  float waveB = 0.06 * bloom * v * cos(v * 14.0 - uAge * 18.0 - 5.0 * phi + layer * 1.1);
+  // Flared liquid base skirt seated directly on the ground (uOrigin.y is ground + 0.55)
+  float skirtFloor = (layer < 0.5 ? 0.82 : (layer < 1.5 ? 0.56 : 0.34)) * (0.40 + 0.60 * bloom);
+  float baseLip = (layer < 0.5 ? 0.30 : (layer < 1.5 ? 0.22 : 0.14)) * (1.0 - smoothstep(0.0, 0.16, v)) * (0.45 + 0.55 * bloom);
+  float rCurve = (0.09 + maxR * bloom) * pow(max(v, 0.0001), 0.72);
+  float r = (max(rCurve, skirtFloor * (1.0 - smoothstep(0.0, 0.36, v))) + baseLip) * mix(0.84, c, v * v) + waveA + waveB;
+  float arch = sin(v * curl);
+  float lipWave = 0.22 * bloom * smoothstep(0.55, 1.0, v) * sin((v - 0.55) * 9.0 + 4.0 * phi + layer);
+  float y = (0.08 + maxH * bloom) * arch * mix(0.82, c, v) - 0.34 * v * v * bloom * bloom + lipWave * 0.36;
+  // Anchor v=0 slightly below grass (-0.62 vs ground at -0.55) so there is zero floating gap on slopes
+  y = mix(-0.62, max(-0.56, y - 0.44), smoothstep(0.0, 0.18, v));
+  vec3 pos = vec3(cos(phi) * r + tiltX * v * bloom, y, sin(phi) * r + tiltZ * v * bloom);
+  return uOrigin + pos;
+}
+
+void main() {
+  vNormal = vec3(0.,1.,0.);
+  vUV = vec2(aPos.w, aShape.x);
+  vWorld = aPos.xyz;
+  if (uMode == 0) {
+    // Delicate glossy droplets separating from the torn liquid crown tips.
+    float z = aSurface.z, r = aSurface.w;
+    float t = .5 * (1. - z);
+    float lag = t * t * aMotion.w;
+    vec3 vel = aMotion.xyz;
+    vec3 gravity = vec3(0., -${GRAVITY}., 0.);
+    vec3 rawAxis = vel - gravity * lag;
+    float axisLen = length(rawAxis);
+    vec3 axis = aShape.y > 0. ? vec3(0.,1.,0.) : (axisLen > 1e-4 ? rawAxis / axisLen : vec3(0.,1.,0.));
+    vec3 upRef = abs(axis.y) > .94 ? vec3(1.,0.,0.) : vec3(0.,1.,0.);
+    vec3 side = aShape.y > 0. ? vec3(1.,0.,0.) : normalize(cross(axis, upRef));
+    vec3 bitan = cross(axis, side);
+    float phi = atan(aSurface.y, aSurface.x);
+    float phase = aShape.x * 41.73;
+
+    float tail = smoothstep(.003, .024, aMotion.w);
+    float wobble = 1. + .20 * sin(2. * phi + phase + uAge * 10.)
+                      + .12 * cos(3. * phi - t * 5. + phase);
+    float splatLobes = 1. + .32 * sin(3. * phi + phase) + .20 * cos(5. * phi - phase);
+    float taper = 1. - tail * t * .76;
+    float radialScale = r * taper * mix(wobble, splatLobes, aShape.y);
+
+    vec3 radial = aSurface.x * side + aSurface.y * bitan;
+    vec3 offset = aPos.w * (axis * (z * (1. + .22 * tail)) + radial * radialScale);
+    vWorld += (gravity * (.5 * lag) - vel) * lag;
+    offset.xz *= 1. + aShape.y * vec2(1.45, 1.15);
+    offset.y *= 1. - .88 * aShape.y;
+    offset.y += dot(offset.xz, aShape.zw) * aShape.y;
+    vWorld += offset;
+
+    float slope = aPos.w / (aPos.w + length(vel) * t * aMotion.w + 1e-4);
+    vNormal = radial * max(.14, radialScale) + axis * slope * (z * taper - .42 * tail * r * r);
+    vNormal.y *= 1. + 6. * aShape.y;
+    vNormal.xz -= vNormal.y * aShape.zw * aShape.y;
+  } else if (uMode == 3) {
+    // Cohesive 3D Voronoi-webbed liquid blood splash sheets
+    float phi = aPos.x;
+    float v = aPos.y;
+    float layer = aPos.z;
+    vec3 p0 = evalSheet(phi, v, layer);
+    vec3 pV1 = evalSheet(phi, min(1.0, v + 0.02), layer);
+    vec3 pV0 = evalSheet(phi, max(0.0, v - 0.02), layer);
+    vec3 dV = pV1 - pV0;
+    float dVLen = length(dV);
+    dV = dVLen > 1e-5 ? dV / dVLen : vec3(cos(phi), 1.0, sin(phi));
+    vec3 dPhi = v > 0.005
+      ? (evalSheet(phi + 0.02, v, layer) - evalSheet(phi - 0.02, v, layer))
+      : vec3(-sin(phi), 0.0, cos(phi));
+    float dPhiLen = length(dPhi);
+    dPhi = dPhiLen > 1e-5 ? dPhi / dPhiLen : vec3(-sin(phi), 0.0, cos(phi));
+    vec3 nrm = cross(dV, dPhi);
+    float nLen = length(nrm);
+    vNormal = nLen > 1e-5 ? nrm / nLen : vec3(0., -1., 0.);
+    vWorld = p0;
+    vUV = vec2(v, phi + layer * 2.0944);
+  } else if (uMode == 2) {
+    float i = float(gl_InstanceID);
+    float a = i * 2.4;
+    float speed = fract(i * .618 + .36);
+    float size = (.22 + uAge * 3.) * (.7 + .6 * speed);
+    vec3 drift = vec3(cos(a), .12 + 1.15 * fract(i * .31), sin(a));
+    vUV = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.;
+    vWorld = uOrigin + drift * uAge * (3. + speed * 6.)
+           + size * (vUV.x * uRight + vUV.y * uUp);
+  }
+  gl_Position = uVP * vec4(vWorld, 1.);
+}`;
+
+const BURST_FS = `#version 300 es
+precision highp float;
+uniform highp int uMode;
+uniform vec3 uEye, uSun;
+uniform float uAge;
+in vec3 vWorld, vNormal;
+in vec2 vUV;
+out vec4 fragColor;
+
+// Seamless cylindrical Voronoi for authentic fluid fenestration (round tear-holes
+// surrounded by thick, glossy interconnected liquid blood webs).
+vec2 cylVoronoi(vec2 p, float cols) {
+  vec2 ip = floor(p);
+  vec2 fp = fract(p);
+  float d1 = 8.0;
+  float d2 = 8.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 g = vec2(float(x), float(y));
+      vec2 cell = ip + g;
+      cell.x = mod(cell.x, cols);
+      vec2 h = fract(sin(vec2(
+        dot(cell, vec2(127.1, 311.7)),
+        dot(cell, vec2(269.5, 183.3))
+      )) * 43758.5453);
+      vec2 r = g + 0.12 + 0.76 * h - fp;
+      float d = dot(r, r);
+      if (d < d1) {
+        d2 = d1;
+        d1 = d;
+      } else if (d < d2) {
+        d2 = d;
+      }
+    }
+  }
+  float s1 = sqrt(d1);
+  return vec2(s1, sqrt(d2) - s1);
+}
+
+void main() {
+  if (uMode == 0) {
+    vec3 n = normalize(vNormal);
+    vec3 view = normalize(uEye - vWorld);
+    float lit = smoothstep(-.42, .88, dot(n, uSun));
+    float rim = pow(1. - clamp(dot(n, view), 0., 1.), 2.6);
+    float spec = max(0., dot(n, normalize(view + uSun)));
+    vec3 red = mix(vec3(.07,.001,.004), vec3(.72,.018,.024), lit) * (.58 + .46 * vUV.y);
+    red += vec3(.48,.025,.028) * rim;
+    red += vec3(1.,.86,.84) * (.22 * pow(spec, 16.) + 1.65 * pow(spec, 92.));
+    fragColor = vec4(red, 1.);
+  } else if (uMode == 3) {
+    // High-speed viscous red liquid splash sheet with Voronoi cellular webbing
+    float v = vUV.x;
+    float u = vUV.y / 6.2831853;
+    float ageFlow = uAge * 2.2;
+
+    // Slight organic fluid warp so holes stretch along the outward splash
+    float warpU = u + 0.018 * sin(v * 9.0 + vUV.y * 3.0 - uAge * 10.0);
+    float warpV = v * 1.15 - ageFlow * 0.45;
+
+    // Primary large tear-holes + secondary smaller cellular bubbles/holes
+    vec2 vor1 = cylVoronoi(vec2(warpU * 11.0, warpV * 4.4), 11.0);
+    vec2 vor2 = cylVoronoi(vec2((warpU + 0.37) * 21.0, (warpV + 0.19) * 8.2), 21.0);
+
+    // Keep lower skirt (v < 0.28) cohesive solid glossy fluid with zero detached boomerang scraps
+    float skirtSolid = 1.0 - smoothstep(0.24, 0.34, v);
+    float stretch = smoothstep(0.28, 0.94, v) * (0.50 + 0.58 * smoothstep(0.02, 0.20, uAge));
+    float holeR1 = stretch * 0.52;
+    float holeR2 = smoothstep(0.36, 0.96, v) * (0.26 + 0.32 * smoothstep(0.04, 0.22, uAge));
+
+    // Distance inside the liquid web (positive = liquid, <= 0 = open hole)
+    float web1 = vor1.x - holeR1;
+    float web2 = vor2.x - holeR2;
+    // Outer ragged rim breakup
+    float rimBreak = (1.0 - smoothstep(0.76, 1.0, v)) * 0.32 + (0.20 - vor1.y) * 0.55;
+    float liquidField = max(skirtSolid * 0.35, min(min(web1, web2), rimBreak + 0.14));
+
+    // Compute smooth rounded thickness before discard (keeps dFdx/dFdy in uniform flow!)
+    float thickness = smoothstep(0.0, 0.20, liquidField);
+    vec3 dPosX = dFdx(vWorld);
+    vec3 dPosY = dFdy(vWorld);
+    float dThkX = dFdx(thickness);
+    float dThkY = dFdy(thickness);
+
+    if (v >= 0.28 && liquidField <= 0.0) discard;
+
+    // Sculpt scale-invariant 3D rounded cylindrical liquid-strand normals along every hole edge!
+    float vNLen = length(vNormal);
+    vec3 rawBaseN = vNLen > 1e-4 ? (vNormal / vNLen) : vec3(0.0, 1.0, 0.0);
+    vec3 baseN = gl_FrontFacing ? rawBaseN : -rawBaseN;
+    vec3 r1v = cross(dPosY, baseN);
+    vec3 r2v = cross(baseN, dPosX);
+    float det = dot(dPosX, r1v);
+    float safeDet = (det >= 0.0 ? 1.0 : -1.0) * max(abs(det), 1e-4);
+    vec3 surfGrad = (r1v * dThkX + r2v * dThkY) / safeDet;
+    float gLen = length(surfGrad);
+    vec3 clampedGrad = gLen > 6.0 ? surfGrad * (6.0 / gLen) : surfGrad;
+    // Also add subtle glossy fluid surface ripples
+    float r1 = sin(vUV.y * 8.0 + v * 12.0 - uAge * 14.0);
+    float r2 = cos(vUV.y * 15.0 - v * 17.0 + uAge * 9.0);
+    vec3 nRaw = baseN - clampedGrad * 0.22 + vec3(0.05 * r1, 0.04 * r2, 0.05 * r2);
+    float nLen = length(nRaw);
+    vec3 n = nLen > 1e-4 ? nRaw / nLen : baseN;
+
+    vec3 view = normalize(uEye - vWorld);
+    vec3 halfVec = normalize(view + uSun);
+    // Secondary crisp rim/fill light from above-opposite for studio-grade wet liquid sheen
+    vec3 fillDir = normalize(vec3(-0.48, 0.72, -0.50));
+    vec3 fillHalf = normalize(view + fillDir);
+
+    float ndl = dot(n, uSun);
+    float lit = smoothstep(-0.38, 0.88, ndl);
+    float fresnel = pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 2.4);
+    float spec1 = max(0.0, dot(n, halfVec));
+    float spec2 = max(0.0, dot(n, fillHalf));
+
+    // Deep glossy oxblood / dark venous ruby palette (matching high-speed red fluid splash!)
+    vec3 oxbloodDark = vec3(0.055, 0.001, 0.003);
+    vec3 viscousRed = vec3(0.48, 0.015, 0.018);
+    vec3 rubyTranslucent = vec3(0.88, 0.045, 0.030);
+
+    // Thinner edges & sunlit curves glow translucent ruby; thick ridges stay deep oxblood
+    float edgeThin = 1.0 - smoothstep(0.0, 0.55, thickness);
+    vec3 col = mix(oxbloodDark, viscousRed, lit * (0.68 + 0.32 * thickness));
+    col = mix(col, rubyTranslucent, (edgeThin * 0.48 + lit * 0.25) * smoothstep(0.12, 0.85, v));
+    col += vec3(0.55, 0.03, 0.03) * fresnel * 0.75;
+    // Crisp wet studio specular highlights sliding across every liquid bridge & fold
+    col += vec3(1.0, 0.88, 0.86) * (
+      0.24 * pow(spec1, 18.0) +
+      1.85 * pow(spec1, 96.0) +
+      0.65 * pow(spec2, 48.0)
+    );
+
+    float aa = smoothstep(0.0, 0.025, liquidField);
+    float fade = 1.0 - smoothstep(0.18, 0.28, uAge);
+    float alpha = clamp(aa * (0.97 - 0.10 * edgeThin) * fade, 0.0, 1.0);
+    if (alpha < 0.02) discard;
+    fragColor = vec4(col * alpha, alpha);
+  } else if (uMode == 1) {
+    float d = vUV.x;
+    float aa = min(.16, fwidth(d));
+    float lip = 1. - smoothstep(.025, .059 + aa, abs(d));
+    float wake = exp(-5. * abs(d)) + .38 * exp(-27. * abs(d + .32));
+    float alpha = min(1., .8 * lip + .76 * wake) * (1. - smoothstep(.12, .24, uAge));
+    vec3 col = mix(vec3(0.58, 0.015, 0.045), vec3(0.92, 0.16, 0.18), lip * 0.92);
+    fragColor = vec4(col * alpha, alpha * .88);
+  } else {
+    float falloff = max(0., 1. - dot(vUV,vUV));
+    float wisps = sin(dot(vWorld, vec3(8.,11.,-4.)) - uAge * 15.) *
+                  sin(dot(vWorld, vec3(17.,-8.,7.)) + uAge * 12.);
+    float alpha = (.25 + .09 * wisps) * falloff * falloff * (1. - smoothstep(.08,.24,uAge));
+    fragColor = vec4(vec3(.88,.015,.085) * alpha, alpha);
+  }
+}`;
+
+function createEruption(gl, rand, groundAt) {
+  const program = createProgram(gl, BURST_VS, BURST_FS);
+  if (!program) return null;
+  const u = {};
+  for (const name of ['VP', 'Origin', 'Right', 'Up', 'Age', 'Mode', 'Eye', 'Sun']) {
+    u[name] = gl.getUniformLocation(program, 'u' + name);
+  }
+  const drops = new Float32Array(DROP_COUNT * 12);
+  const wave = new Float32Array((WAVE_SEGMENTS + 1) * 8);
+  const origin = new Float32Array(3);
+  const particles = [];
+  let age = 0, count = 0;
+
+  const dropVAO = gl.createVertexArray(), waveVAO = gl.createVertexArray(), sheetVAO = gl.createVertexArray();
+  const indexBuffer = gl.createBuffer();
+  const indices = new Uint16Array(SIDES * BANDS * 6);
+  for (let i = 0; i < SIDES * BANDS; i++) {
+    const j = (i + 1) % SIDES ? i + 1 : i + 1 - SIDES;
+    indices.set([i, j, i + SIDES, j, j + SIDES, i + SIDES], i * 6);
+  }
+
+  // Build 3-layer concentric asymmetrical 3D liquid crown sheet geometry (static VBO + IBO)
+  const vertsPerLayer = (SHEET_SEGS + 1) * (SHEET_RINGS + 1);
+  const sheetVerts = new Float32Array(vertsPerLayer * SHEET_LAYERS * 4);
+  const sheetIdxCount = SHEET_SEGS * SHEET_RINGS * 6 * SHEET_LAYERS;
+  const sheetIndices = new Uint16Array(sheetIdxCount);
+  let sv = 0, si = 0;
+  for (let layer = 0; layer < SHEET_LAYERS; layer++) {
+    const baseV = layer * vertsPerLayer;
+    for (let r = 0; r <= SHEET_RINGS; r++) {
+      const v = r / SHEET_RINGS;
+      for (let s = 0; s <= SHEET_SEGS; s++) {
+        const phi = (s / SHEET_SEGS) * Math.PI * 2;
+        sheetVerts[sv++] = phi;
+        sheetVerts[sv++] = v;
+        sheetVerts[sv++] = layer;
+        sheetVerts[sv++] = 0;
+      }
+    }
+    for (let r = 0; r < SHEET_RINGS; r++) {
+      for (let s = 0; s < SHEET_SEGS; s++) {
+        const a = baseV + r * (SHEET_SEGS + 1) + s;
+        const b = a + 1;
+        const c = a + (SHEET_SEGS + 1);
+        const d = c + 1;
+        sheetIndices[si++] = a; sheetIndices[si++] = b; sheetIndices[si++] = c;
+        sheetIndices[si++] = b; sheetIndices[si++] = d; sheetIndices[si++] = c;
+      }
+    }
+  }
+  gl.bindVertexArray(sheetVAO);
+  const sheetBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, sheetBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, sheetVerts, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+  const sheetIndexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sheetIndexBuffer);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, sheetIndices, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+  function stream(vao, data, sizes, divisor) {
+    gl.bindVertexArray(vao);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.STREAM_DRAW);
+    const stride = sizes.reduce((sum, n) => sum + n, 0) * 4;
+    let offset = 0;
+    sizes.forEach((n, i) => {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, n, gl.FLOAT, false, stride, offset);
+      gl.vertexAttribDivisor(i, divisor);
+      offset += n * 4;
+    });
+    return buffer;
+  }
+  const waveBuffer = stream(waveVAO, wave, [4], 0);
+  const dropBuffer = stream(dropVAO, drops, [4, 4, 4], 1);
+  const surface = new Float32Array(SIDES * (BANDS + 1) * 4);
+  for (let i = 0; i < surface.length / 4; i++) {
+    const phi = (i % SIDES) * 2 * Math.PI / SIDES;
+    const theta = Math.floor(i / SIDES) * Math.PI / BANDS;
+    surface.set([Math.cos(phi), Math.sin(phi), Math.cos(theta), Math.sin(theta)], i * 4);
+  }
+  const surfaceBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, surfaceBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, surface, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+  function launch(x, y, z) {
+    origin.set([x, y, z]);
+    age = count = 0;
+    particles.length = 0;
+    for (let i = 0; i < DROP_COUNT; i++) {
+      // Delicate secondary droplets detaching from the liquid crown rim
+      const a = i * 2.39996 + (rand() - .5) * .35;
+      const crownBoost = 1.0 + 0.22 * Math.sin(5 * a + 0.4) + 0.16 * Math.cos(8 * a - 1.1);
+      const radial = (6.5 + rand() * 9.5) * crownBoost;
+      const vy = (7.0 + rand() * 11.5) * crownBoost;
+      particles.push({
+        x: x + Math.cos(a) * 0.22,
+        y: y + 0.15,
+        z: z + Math.sin(a) * 0.22,
+        vx: radial * Math.cos(a), vy, vz: radial * Math.sin(a),
+        delay: 0.012 + rand() ** 1.5 * .065,
+        radius: .012 + rand() ** 1.6 * .022,
+        trail: .012 + rand() * .018,
+        tint: rand(), bounced: false, flat: 0, slopeX: 0, slopeZ: 0,
+      });
+    }
+  }
+
+  function update(dt, grid) {
+    age += dt;
+    count = 0;
+    for (const p of particles) {
+      const t = age - p.delay;
+      if (t <= 0) continue;
+      const step = Math.min(dt, t);
+      p.x += p.vx * step;
+      p.z += p.vz * step;
+      p.y += (p.vy - .5 * GRAVITY * step) * step;
+      p.vy -= GRAVITY * step;
+      const floor = groundAt(grid, p.x, p.z);
+      if (p.y < floor + p.radius && p.vy < 0) {
+        p.trail = 0;
+        if (!p.bounced && p.vy < -4) {
+          p.y = floor + p.radius;
+          p.vy *= -.32;
+          p.vx *= .54;
+          p.vz *= .54;
+          p.bounced = true;
+        } else {
+          if (!p.flat) {
+            const r = p.radius;
+            p.slopeX = (groundAt(grid, p.x + r, p.z) - groundAt(grid, p.x - r, p.z)) / (2 * r);
+            p.slopeZ = (groundAt(grid, p.x, p.z + r) - groundAt(grid, p.x, p.z - r)) / (2 * r);
+          }
+          p.flat = Math.min(1, p.flat + step * 50);
+          p.y = floor + p.radius * (1 - .88 * p.flat);
+          p.vx = p.vz = 0;
+          p.vy = 0;
+        }
+      }
+      const o = count++ * 12;
+      drops[o] = p.x; drops[o+1] = p.y; drops[o+2] = p.z;
+      drops[o+3] = p.radius * Math.min(1, t * 170);
+      drops[o+4] = p.vx; drops[o+5] = p.vy; drops[o+6] = p.vz;
+      drops[o+7] = Math.min(p.trail, t);
+      drops[o+8] = p.tint; drops[o+9] = p.flat;
+      drops[o+10] = p.slopeX; drops[o+11] = p.slopeZ;
+    }
+    const radius = .20 + 3.55 * (1 - Math.exp(-8 * age));
+    const width = Math.min(.56, radius * .68);
+    for (let i = 0; i <= WAVE_SEGMENTS; i++) {
+      const a = i * Math.PI * 2 / WAVE_SEGMENTS;
+      const dx = Math.cos(a), dz = Math.sin(a);
+      for (let edge = 0; edge < 2; edge++) {
+        const d = edge ? .72 : -1;
+        const x = origin[0] + dx * (radius + width * d);
+        const z = origin[2] + dz * (radius + width * d);
+        const o = i * 8 + edge * 4;
+        wave[o] = x; wave[o+1] = groundAt(grid, x, z) + .095;
+        wave[o+2] = z; wave[o+3] = d;
+      }
+    }
+  }
+
+  function render(vp, right, up, eye, sun) {
+    gl.useProgram(program);
+    gl.uniformMatrix4fv(u.VP, false, vp);
+    gl.uniform3fv(u.Origin, origin);
+    gl.uniform3fv(u.Right, right);
+    gl.uniform3fv(u.Up, up);
+    gl.uniform3fv(u.Eye, eye);
+    gl.uniform3fv(u.Sun, sun);
+    gl.uniform1f(u.Age, age);
+
+    gl.depthMask(true);
+    gl.uniform1i(u.Mode, 0);
+    gl.bindVertexArray(dropVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dropBuffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, drops);
+    gl.drawElementsInstanced(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0, count);
+
+    // Cohesive 3D liquid blood crown sheet (glossy two-sided Voronoi-webbed membranes)
+    if (age < 0.28) {
+      gl.depthMask(age < 0.17);
+      gl.uniform1i(u.Mode, 3);
+      gl.bindVertexArray(sheetVAO);
+      gl.drawElements(gl.TRIANGLES, sheetIdxCount, gl.UNSIGNED_SHORT, 0);
+    }
+
+    gl.depthMask(false);
+    gl.uniform1i(u.Mode, 1);
+    gl.bindVertexArray(waveVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, waveBuffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, wave);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, wave.length / 4);
+    gl.uniform1i(u.Mode, 2);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 18);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
+  function warmup(sun) {
+    // 1x1 scissor warmup draw at startup matching render()'s exact blend/colorMask/depth state
+    // so Metal/ANGLE compiles & caches all 4 exact GPU PSOs before frame 1 (zero first-burst stutter!).
+    const prevProgram = gl.getParameter(gl.CURRENT_PROGRAM);
+    const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+    const prevScissorBox = gl.getParameter(gl.SCISSOR_BOX);
+    const prevDepthTest = gl.isEnabled(gl.DEPTH_TEST);
+    const prevDepthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
+    const prevBlend = gl.isEnabled(gl.BLEND);
+    const prevCull = gl.isEnabled(gl.CULL_FACE);
+    const prevBlendSrcRGB = gl.getParameter(gl.BLEND_SRC_RGB);
+    const prevBlendDstRGB = gl.getParameter(gl.BLEND_DST_RGB);
+    const prevBlendSrcA = gl.getParameter(gl.BLEND_SRC_ALPHA);
+    const prevBlendDstA = gl.getParameter(gl.BLEND_DST_ALPHA);
+
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(0, 0, 1, 1);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.CULL_FACE);
+
+    const idVP = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+    const r = new Float32Array([1,0,0]);
+    const uVec = new Float32Array([0,1,0]);
+    const eVec = new Float32Array([0,2,5]);
+
+    gl.useProgram(program);
+    gl.uniformMatrix4fv(u.VP, false, idVP);
+    gl.uniform3fv(u.Origin, origin);
+    gl.uniform3fv(u.Right, r);
+    gl.uniform3fv(u.Up, uVec);
+    gl.uniform3fv(u.Eye, eVec);
+    gl.uniform3fv(u.Sun, sun);
+    gl.uniform1f(u.Age, 0.08);
+
+    gl.depthMask(true);
+    gl.uniform1i(u.Mode, 0);
+    gl.bindVertexArray(dropVAO);
+    gl.drawElementsInstanced(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0, 1);
+
+    gl.uniform1i(u.Mode, 3);
+    gl.bindVertexArray(sheetVAO);
+    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+
+    gl.depthMask(false);
+    gl.uniform1i(u.Mode, 1);
+    gl.bindVertexArray(waveVAO);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.uniform1i(u.Mode, 2);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
+
+    gl.bindVertexArray(null);
+    gl.useProgram(prevProgram);
+    gl.blendFuncSeparate(prevBlendSrcRGB, prevBlendDstRGB, prevBlendSrcA, prevBlendDstA);
+    gl.depthMask(prevDepthMask);
+    gl.scissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
+    if (!prevScissor) gl.disable(gl.SCISSOR_TEST);
+    if (!prevDepthTest) gl.disable(gl.DEPTH_TEST);
+    if (!prevBlend) gl.disable(gl.BLEND);
+    if (prevCull) gl.enable(gl.CULL_FACE);
+  }
+
+  function dispose() {
+    gl.deleteVertexArray(dropVAO);
+    gl.deleteVertexArray(waveVAO);
+    gl.deleteVertexArray(sheetVAO);
+    gl.deleteBuffer(surfaceBuffer);
+    gl.deleteBuffer(indexBuffer);
+    gl.deleteBuffer(dropBuffer);
+    gl.deleteBuffer(waveBuffer);
+    gl.deleteBuffer(sheetBuffer);
+    gl.deleteBuffer(sheetIndexBuffer);
+    gl.deleteProgram(program);
+  }
+  return { launch, update, render, warmup, dispose };
+}
+
 export function createCombatSparksVfx(gl, volcanoSurface = null) {
   const volcanoHeightAt = volcanoSurface?.heightAt || null;
   // Defensive fallback if WebGL2 context is unavailable
@@ -385,6 +962,7 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
 
   let head = 0;
   let activeCount = 0;
+  let liveSlots = 0;
   let scanCursor = 0;
   let clashCooldown = 0.0;
   let disposed = false;
@@ -400,12 +978,12 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     return ((x >>> 0) & 0x0fffffff) * (1.0 / 268435456.0);
   }
 
-  function sampleTerrainY(gridFloat, gx, gy) {
+  function sampleTerrainY(gridFloat, gx, gy, offset = 0) {
     if (!gridFloat || gridFloat.length < GRID_SIZE * GRID_SIZE * GRID_STRIDE) {
       return SEA_LEVEL * HEIGHT_SCALE;
     }
-    const cx = gx < 0 ? 0 : gx > 63.999 ? 63.999 : gx;
-    const cy = gy < 0 ? 0 : gy > 63.999 ? 63.999 : gy;
+    const cx = Math.max(0, Math.min(63.999, gx + offset));
+    const cy = Math.max(0, Math.min(63.999, gy + offset));
     const x0 = cx | 0;
     const y0 = cy | 0;
     const x1 = x0 < 63 ? x0 + 1 : 63;
@@ -441,6 +1019,7 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
   ) {
     const idx = head;
     head = (head + 1) % MAX_PARTICLES;
+    if (life[idx] <= 0.0) liveSlots++;
 
     posX[idx] = px;
     posY[idx] = py;
@@ -536,18 +1115,22 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     }
   }
 
-  // Guarantee a burst even if the regular per-tick death budget was
-  // exhausted. Spread the initial spray out so it reads in bullet time.
+  let bursting = false;
+
+  function groundAt(grid, x, z) {
+    // Match the terrain texture's half-cell offset without shifting the volcano.
+    return sampleTerrainY(grid, x / WORLD_SCALE + WORLD_HALF, z / WORLD_SCALE + WORLD_HALF, -0.5);
+  }
+
+  // Eagerly compile and warm up the 3D blood explosion shaders + GPU pipeline at startup
+  // so the first final-kill explosion runs with zero frame stutter!
+  const eruption = createEruption(gl, rand, groundAt);
+  eruption?.warmup(sunDir);
+
   function finalBurst(wx, wy, wz) {
-    for (let i = 0; i < 26; i++) {
-      const a = i * 2.4;
-      const radius = 0.25 + rand() * 0.82;
-      const speed = 4 + rand() * 9;
-      emit(wx + radius * Math.cos(a), wy + rand() * 1.1 - 0.25, wz + radius * Math.sin(a),
-        Math.cos(a) * speed, 2 + rand() * 9, Math.sin(a) * speed,
-        wy - 0.52, 0.4 + rand() * 0.25, 0.08 + rand() * 0.14,
-        -18, 1.8, a, 2, 0, 0.72 + rand() * 0.26, 0.02, 0.1, KIND_PUFF, rand());
-    }
+    if (disposed || !eruption) return;
+    eruption.launch(wx, wy, wz);
+    bursting = true;
   }
 
   function spawnClashSparks(wx, terrainY, wz, dirX, dirZ) {
@@ -636,10 +1219,12 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     for (let step = 0; step < count; step++) {
       const i = startIdx + step < count ? startIdx + step : startIdx + step - count;
       const base = i * AGENT_STRIDE;
-      const state = agentsFloat[base + A_STATE] | 0;
       const isAlive = agentsFloat[base + A_ALIVE] > 0.5 ? 1 : 0;
-
       const tracked = i < MAX_TRACKED_AGENTS;
+      if (tracked && isAlive === 0 && prevAlive[i] === 0 && prevState[i] !== ST_JUST_DIED) {
+        continue;
+      }
+      const state = agentsFloat[base + A_STATE] | 0;
       const diedNow = tracked
         ? ((prevAlive[i] === 1 && isAlive === 0) || (state === ST_JUST_DIED && prevState[i] !== ST_JUST_DIED))
         : (state === ST_JUST_DIED);
@@ -688,14 +1273,20 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     }
   }
 
-  function update(dt) {
+  function update(dt, grid) {
     if (disposed) return;
     if (!(dt > 0)) return;
+    if (bursting) return eruption.update(dt, grid);
     const step = dt > 0.05 ? 0.05 : dt;
 
     if (clashCooldown > 0.0) {
       clashCooldown -= step;
       if (clashCooldown < 0.0) clashCooldown = 0.0;
+    }
+
+    if (liveSlots <= 0) {
+      activeCount = 0;
+      return;
     }
 
     let writeIdx = 0;
@@ -706,6 +1297,7 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
       const pAge = age[i] + step;
       if (pAge >= pLife) {
         life[i] = 0.0;
+        liveSlots--;
         continue;
       }
       age[i] = pAge;
@@ -810,8 +1402,8 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     activeCount = writeIdx;
   }
 
-  function render(vp, camRight, camUp, _timeSec) {
-    if (disposed || activeCount <= 0 || !vp) return;
+  function render(vp, camRight, camUp, eye) {
+    if (disposed || (!bursting && activeCount <= 0) || !vp) return;
 
     // Safely normalize camRight and camUp into preallocated scratch buffers
     let rx = camRight ? camRight[0] : 1.0;
@@ -848,26 +1440,6 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     }
     toCamVec[0] = fx; toCamVec[1] = fy; toCamVec[2] = fz;
 
-    // Upload only the active slice of the preallocated instance buffer
-    gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, instData.subarray(0, activeCount * INSTANCE_FLOATS));
-
-    const prevBlend = gl.isEnabled(gl.BLEND);
-    const prevDepthTest = gl.isEnabled(gl.DEPTH_TEST);
-    const prevCull = gl.isEnabled(gl.CULL_FACE);
-    const prevDepthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
-    const prevBlendSrcRGB = gl.getParameter(gl.BLEND_SRC_RGB);
-    const prevBlendDstRGB = gl.getParameter(gl.BLEND_DST_RGB);
-    const prevBlendSrcA = gl.getParameter(gl.BLEND_SRC_ALPHA);
-    const prevBlendDstA = gl.getParameter(gl.BLEND_DST_ALPHA);
-
-    gl.useProgram(program);
-    gl.uniformMatrix4fv(uVP, false, vp);
-    gl.uniform3fv(uCamRight, rightVec);
-    gl.uniform3fv(uCamUp, upVec);
-    gl.uniform3fv(uCamToCam, toCamVec);
-    gl.uniform3fv(uSunDir, sunDir);
-
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.disable(gl.CULL_FACE);
@@ -875,21 +1447,34 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
     // Premultiplied alpha: crisp opaque toon puffs + bright gleaming sparks in one draw call
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    gl.bindVertexArray(vao);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, activeCount);
-    gl.bindVertexArray(null);
+    if (bursting) {
+      eruption.render(vp, rightVec, upVec, eye, sunDir);
+    } else {
+      // Upload only the active slice of the preallocated instance buffer
+      gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, instData.subarray(0, activeCount * INSTANCE_FLOATS));
 
-    // Restore caller GL state
-    gl.blendFuncSeparate(prevBlendSrcRGB, prevBlendDstRGB, prevBlendSrcA, prevBlendDstA);
-    gl.depthMask(prevDepthMask);
-    if (!prevBlend) gl.disable(gl.BLEND);
-    if (!prevDepthTest) gl.disable(gl.DEPTH_TEST);
-    if (prevCull) gl.enable(gl.CULL_FACE);
+      gl.useProgram(program);
+      gl.uniformMatrix4fv(uVP, false, vp);
+      gl.uniform3fv(uCamRight, rightVec);
+      gl.uniform3fv(uCamUp, upVec);
+      gl.uniform3fv(uCamToCam, toCamVec);
+      gl.uniform3fv(uSunDir, sunDir);
+
+      gl.bindVertexArray(vao);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, activeCount);
+      gl.bindVertexArray(null);
+    }
+
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
   }
 
   function reset(agentsFloat, numAgents) {
+    bursting = false;
     life.fill(0.0);
     activeCount = 0;
+    liveSlots = 0;
     clashCooldown = 0.0;
     prevState.fill(0);
     prevAlive.fill(0);
@@ -906,6 +1491,7 @@ export function createCombatSparksVfx(gl, volcanoSurface = null) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    eruption?.dispose();
     gl.deleteBuffer(quadVbo);
     gl.deleteBuffer(instVbo);
     gl.deleteVertexArray(vao);

@@ -265,12 +265,16 @@ function slash(c, rand, path) {
 function obsidian(c, rand, path) {
   splatter(c, rand, 660, 4);
   c.lineJoin = 'bevel';
-  c.shadowColor = '#ff0c16';
-  c.shadowBlur = 24;
-  stroke(c, path, '#ff371d', 7);
+  // Crisp outer crimson separation glow so N-N-I-H-I pops cleanly off dark backgrounds
+  c.shadowColor = '#ff1c24';
+  c.shadowBlur = 32;
+  stroke(c, path, '#ff2d1f88', 11);
+  c.shadowColor = '#ff3824';
+  c.shadowBlur = 12;
+  stroke(c, path, '#ff4d2e', 7);
   c.shadowBlur = 0;
-  stroke(c, path, gradient(c, 0, -92, 0, 95, ['#ffc1a2','#fb4227','#660209','#ff8550']), 5);
-  c.fillStyle = gradient(c, 0, -90, 0, 92, ['#52454d','#251820','#0b090e','#31070f']);
+  stroke(c, path, gradient(c, 0, -94, 0, 95, ['#fff5eb','#ff7a59','#b80f1a','#ffe0c8']), 6);
+  c.fillStyle = gradient(c, 0, -90, 0, 92, ['#68545e','#2c1b24','#100b13','#3b0b14']);
   c.fill(path);
   c.save();
   c.clip(path);
@@ -280,12 +284,14 @@ function obsidian(c, rand, path) {
     facet.moveTo(x, y);
     facet.lineTo(x + rand() * 45, y - rand() * 62);
     facet.lineTo(x - rand() * 46, y + rand() * 54);
-    c.fillStyle = i % 3 ? '#06030848' : '#cbafaf15';
+    c.fillStyle = i % 3 ? '#06030848' : '#cbafaf18';
     c.fill(facet);
   }
   stroke(c, path, '#0009', 12);
-  c.translate(3, 4);
-  stroke(c, path, '#f6937e66', 4);
+  c.translate(2.5, 3);
+  stroke(c, path, '#ffe7d4cc', 4.5);
+  c.translate(-5, -6);
+  stroke(c, path, '#ff452e99', 3);
   c.restore();
 
   const veins = new Path2D(), hairs = new Path2D();
@@ -372,9 +378,15 @@ function chrome(c, rand) {
     }
     ctx.save();
     ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.globalCompositeOperation = 'lighter';
     const x = -695 + (t * 910 % 1740);
-    stroke(ctx, tube, gradient(ctx, x - 105, -30, x + 105, 30,
-      ['#fff0','#ffd1d333','#fff9','#ffc5bf44','#fff0']), 40);
+    // Narrow gleaming additive sweep masked to the chrome tube core (no milky grey-pink wash)
+    ctx.translate(-3, -5);
+    stroke(ctx, tube, gradient(ctx, x - 48, -22, x + 48, 22,
+      ['#fff0', '#ff6b7220', '#ffcbd066', '#ff6b7220', '#fff0']), 19);
+    ctx.translate(-3, -4);
+    stroke(ctx, tube, gradient(ctx, x - 34, -18, x + 34, 18,
+      ['#fff0', '#ffffff33', '#ffffffdd', '#ffffff33', '#fff0']), 7);
     ctx.restore();
   };
 }
@@ -388,7 +400,12 @@ export function createAnnihilatedFx(root) {
   const base = document.createElement('canvas');
   const art = base.getContext('2d');
   const path = lettering();
+  const STYLE_STORAGE_KEY = 'bloodbath_annihilated_style_v1';
   let previous = -1;
+  try {
+    const saved = Number(sessionStorage.getItem(STYLE_STORAGE_KEY));
+    if (Number.isInteger(saved) && saved >= 0 && saved < STYLES.length) previous = saved;
+  } catch {}
   let frame, timer, resizeTimer, draw, style, start;
 
   function resize() {
@@ -441,8 +458,8 @@ export function createAnnihilatedFx(root) {
     hide();
     if (!Number.isInteger(index) || !STYLES[index]) {
       const count = STYLES.length;
-      previous = previous < 0 ? Math.floor(Math.random() * count)
-        : (previous + 1 + Math.floor(Math.random() * (count - 1))) % count;
+      previous = (previous + 1) % count;
+      try { sessionStorage.setItem(STYLE_STORAGE_KEY, String(previous)); } catch {}
       index = previous;
     }
     style = index;

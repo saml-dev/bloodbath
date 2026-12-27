@@ -358,19 +358,6 @@ export function createTargetReticle(gl, volcanoTex = null) {
     const cg = colorRgb && Number.isFinite(colorRgb[1]) ? Math.max(0, Math.min(1, colorRgb[1])) : 0.72;
     const cb = colorRgb && Number.isFinite(colorRgb[2]) ? Math.max(0, Math.min(1, colorRgb[2])) : 0.18;
 
-    const prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
-    const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
-    const prevActiveTex = gl.getParameter(gl.ACTIVE_TEXTURE);
-    const prevBlend = gl.isEnabled(gl.BLEND);
-    const prevDepthTest = gl.isEnabled(gl.DEPTH_TEST);
-    const prevCull = gl.isEnabled(gl.CULL_FACE);
-    const prevDepthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
-    const prevDepthFunc = gl.getParameter(gl.DEPTH_FUNC);
-    const prevBlendSrcRgb = gl.getParameter(gl.BLEND_SRC_RGB);
-    const prevBlendDstRgb = gl.getParameter(gl.BLEND_DST_RGB);
-    const prevBlendSrcA = gl.getParameter(gl.BLEND_SRC_ALPHA);
-    const prevBlendDstA = gl.getParameter(gl.BLEND_DST_ALPHA);
-
     gl.useProgram(program);
     gl.bindVertexArray(vao);
 
@@ -398,16 +385,9 @@ export function createTargetReticle(gl, volcanoTex = null) {
 
     gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
 
-    // Restore caller WebGL state cleanly
-    gl.depthMask(prevDepthMask);
-    gl.depthFunc(prevDepthFunc);
-    if (!prevDepthTest) gl.disable(gl.DEPTH_TEST);
-    if (prevCull) gl.enable(gl.CULL_FACE);
-    gl.blendFuncSeparate(prevBlendSrcRgb, prevBlendDstRgb, prevBlendSrcA, prevBlendDstA);
-    if (!prevBlend) gl.disable(gl.BLEND);
-    gl.activeTexture(prevActiveTex);
-    gl.bindVertexArray(prevVao);
-    gl.useProgram(prevProg);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.bindVertexArray(null);
   }
 
   function dispose() {

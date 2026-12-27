@@ -214,9 +214,9 @@ function randRange(min, max) {
  * Generates a jagged 3D polyline between two points using recursive midpoint displacement.
  * Returns a flat array of length (segments + 1) * 3.
  */
-function buildJaggedPath(ax, ay, az, bx, by, bz, segments, maxOffset, endTaperPower) {
+function buildJaggedPath(ax, ay, az, bx, by, bz, segments, maxOffset, endTaperPower, out) {
   const count = segments + 1;
-  const pts = new Float32Array(count * 3);
+  const pts = out && out.length >= count * 3 ? out : new Float32Array(count * 3);
 
   for (let i = 0; i < count; i++) {
     const t = i / segments;
@@ -589,7 +589,8 @@ export function createLightningVfx(gl) {
       wx, wy + 0.12, wz,
       MAIN_SEGMENTS,
       4.4 * ampScale,
-      0.72
+      0.72,
+      strike.mainPts
     );
 
     for (let f = 0; f < strike.forks.length; f++) {
@@ -602,7 +603,7 @@ export function createLightningVfx(gl) {
       const ex = sx + Math.cos(ang) * fork.reach;
       const ey = Math.max(wy + 1.2, sy - fork.drop);
       const ez = sz + Math.sin(ang) * fork.reach;
-      fork.pts = buildJaggedPath(sx, sy, sz, ex, ey, ez, FORK_SEGMENTS, 2.35 * ampScale, 0.65);
+      fork.pts = buildJaggedPath(sx, sy, sz, ex, ey, ez, FORK_SEGMENTS, 2.35 * ampScale, 0.65, fork.pts);
     }
   }
 
@@ -963,20 +964,6 @@ export function createLightningVfx(gl) {
     }
     if (vertCount === 0) return;
 
-    // Preserve host WebGL2 state so we integrate cleanly with any 3D renderer
-    const prevProgram = gl.getParameter(gl.CURRENT_PROGRAM);
-    const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
-    const prevArrayBuf = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
-    const prevBlend = gl.isEnabled(gl.BLEND);
-    const prevDepthTest = gl.isEnabled(gl.DEPTH_TEST);
-    const prevCullFace = gl.isEnabled(gl.CULL_FACE);
-    const prevDepthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
-    const prevDepthFunc = gl.getParameter(gl.DEPTH_FUNC);
-    const prevSrcRgb = gl.getParameter(gl.BLEND_SRC_RGB);
-    const prevDstRgb = gl.getParameter(gl.BLEND_DST_RGB);
-    const prevSrcAlpha = gl.getParameter(gl.BLEND_SRC_ALPHA);
-    const prevDstAlpha = gl.getParameter(gl.BLEND_DST_ALPHA);
-
     gl.useProgram(program);
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -996,23 +983,38 @@ export function createLightningVfx(gl) {
 
     gl.drawArrays(gl.TRIANGLES, 0, vertCount);
 
-    // Restore prior state
-    gl.blendFuncSeparate(prevSrcRgb, prevDstRgb, prevSrcAlpha, prevDstAlpha);
-    if (!prevBlend) gl.disable(gl.BLEND);
-    gl.depthMask(prevDepthMask);
-    gl.depthFunc(prevDepthFunc);
-    if (!prevDepthTest) gl.disable(gl.DEPTH_TEST);
-    if (prevCullFace) gl.enable(gl.CULL_FACE);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
+  }
 
-    gl.bindVertexArray(prevVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, prevArrayBuf);
-    gl.useProgram(prevProgram);
+  function warm(vp, camRight, camUp) {
+    if (!vp) return;
+    gl.useProgram(program);
+    gl.bindVertexArray(vao);
+    if (uVP) gl.uniformMatrix4fv(uVP, false, vp);
+    if (uCamRight) gl.uniform3f(uCamRight, camRight[0], camRight[1], camRight[2]);
+    if (uCamUp) gl.uniform3f(uCamUp, camUp[0], camUp[1], camUp[2]);
+    if (uTime) gl.uniform1f(uTime, 0);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(false);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ZERO, gl.ONE);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
   }
 
   return {
     trigger,
     update,
     render,
+    warm,
     getFlash() { return flashIntensity; },
     getShake() { return shakeIntensity; },
   };

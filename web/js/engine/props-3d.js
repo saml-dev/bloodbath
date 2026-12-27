@@ -837,7 +837,7 @@ export function createProps3D(gl, models) {
     }
 
     // Dynamic glowing Tiki Party Bonfires wherever the player tapped Party!
-    if (batches.partyTotem) {
+    if (batches.partyTotem && (partyList.length > 0 || batches.partyTotem.count > 0)) {
       resetBatch(batches.partyTotem);
       for (let i = 0; i < partyList.length; i++) {
         const p = partyList[i];
@@ -855,7 +855,7 @@ export function createProps3D(gl, models) {
           [1.0, 0.72, 0.18],
         );
       }
-      uploadBatch(gl, batches.partyTotem);
+      if (batches.partyTotem.count > 0) uploadBatch(gl, batches.partyTotem);
     }
 
     // 7 fluffy low-poly clouds gracefully framing the distant ocean horizon (never blocking camera sightlines)
@@ -902,10 +902,8 @@ export function createProps3D(gl, models) {
 
     updateAmbientActors(t, ex, ey, ez);
 
-    const prevCull = gl.isEnabled(gl.CULL_FACE);
-    const prevBlend = gl.isEnabled(gl.BLEND);
-
     gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
@@ -938,8 +936,8 @@ export function createProps3D(gl, models) {
     drawBatch(batches.cloud);
 
     gl.bindVertexArray(null);
-    if (prevCull) gl.enable(gl.CULL_FACE);
-    if (prevBlend) gl.enable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
   }
 
   function dispose() {
