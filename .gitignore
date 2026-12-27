@@ -2,6 +2,7 @@ node_modules/
 .cloudflare/
 sim/.blood/
 server/local-leaderboard.json
+server/local-replay-archive.json
 server/local-metrics.json
 .env
 .env.*

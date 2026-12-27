@@ -20,6 +20,7 @@ const PORT = Number(process.env.PORT ?? 3456);
 const HOST = process.env.HOST ?? "127.0.0.1";
 const WEB_ROOT = resolve(import.meta.dir, "..", "web");
 const LB_FILE = resolve(import.meta.dir, "local-leaderboard.json");
+const REPLAY_ARCHIVE_FILE = resolve(import.meta.dir, "local-replay-archive.json");
 const METRICS_FILE = resolve(import.meta.dir, "local-metrics.json");
 const TOKEN_FILE = resolve(process.env.HOME || "", ".config/bloodbath/metrics-token");
 const X_OAUTH_FILE = resolve(process.env.HOME || "", ".config/bloodbath/x-oauth.json");
@@ -279,6 +280,57 @@ function pruneTrackedPlayersCap(): void {
 }
 
 const store = loadStore();
+
+interface ArchivedReplay {
+  entryId: string;
+  name: string;
+  xUsername?: string | null;
+  timeMs: number;
+  powersUsed: number;
+  createdAt: number;
+  replayJson: string;
+}
+
+function loadReplayArchive(): Map<string, ArchivedReplay> {
+  const map = new Map<string, ArchivedReplay>();
+  try {
+    if (existsSync(REPLAY_ARCHIVE_FILE)) {
+      const raw = JSON.parse(readFileSync(REPLAY_ARCHIVE_FILE, "utf8"));
+      if (Array.isArray(raw)) {
+        for (const r of raw) {
+          if (r && typeof r.entryId === "string" && typeof r.replayJson === "string") {
+            map.set(r.entryId, r);
+          }
+        }
+      }
+    }
+  } catch {}
+  return map;
+}
+
+function saveReplayArchive(map: Map<string, ArchivedReplay>): void {
+  try {
+    writeFileSync(REPLAY_ARCHIVE_FILE, JSON.stringify(Array.from(map.values())));
+  } catch {}
+}
+
+const replayArchive = loadReplayArchive();
+
+function archiveLocalEntry(entry: StoredEntry | undefined): void {
+  if (!entry || !entry.entryId || !entry.replayJson) return;
+  if (!replayArchive.has(entry.entryId)) {
+    replayArchive.set(entry.entryId, {
+      entryId: entry.entryId,
+      name: entry.name,
+      xUsername: entry.xUsername ?? null,
+      timeMs: entry.timeMs,
+      powersUsed: entry.powersUsed,
+      createdAt: entry.updatedAt,
+      replayJson: entry.replayJson,
+    });
+    saveReplayArchive(replayArchive);
+  }
+}
 
 function sortedEntries(): StoredEntry[] {
   return Array.from(store.values()).sort((a, b) => (a.timeMs - b.timeMs) || (a.updatedAt - b.updatedAt));
@@ -599,20 +651,39 @@ const server = Bun.serve({
       if (!entryId) return jsonResp({ ok: false, error: "Invalid replay ID." }, 400);
       const sorted = sortedEntries();
       const idx = sorted.findIndex((r) => r.entryId === entryId && r.replayJson);
-      if (idx < 0) return jsonResp({ ok: false, error: "Replay not found." }, 404);
-      const row = sorted[idx]!;
+      let entryMeta: { rank: number; name: string; xUsername: string | null; timeMs: number; powersUsed: number } | null = null;
+      let replayJson: string | null = null;
+      if (idx >= 0) {
+        const row = sorted[idx]!;
+        entryMeta = {
+          rank: idx + 1,
+          name: row.name,
+          xUsername: row.xUsername ? sanitizeXUsername(row.xUsername) || null : null,
+          timeMs: row.timeMs,
+          powersUsed: row.powersUsed,
+        };
+        replayJson = row.replayJson!;
+      } else {
+        const arc = replayArchive.get(entryId);
+        if (arc) {
+          const rank = sorted.filter((r) => r.timeMs < arc.timeMs || (r.timeMs === arc.timeMs && r.updatedAt < arc.createdAt)).length + 1;
+          entryMeta = {
+            rank,
+            name: arc.name,
+            xUsername: arc.xUsername ? sanitizeXUsername(arc.xUsername) || null : null,
+            timeMs: arc.timeMs,
+            powersUsed: arc.powersUsed,
+          };
+          replayJson = arc.replayJson;
+        }
+      }
+      if (!entryMeta || !replayJson) return jsonResp({ ok: false, error: "Replay not found." }, 404);
       try {
         return new Response(
           JSON.stringify({
             ok: true,
-            entry: {
-              rank: idx + 1,
-              name: row.name,
-              xUsername: row.xUsername ? sanitizeXUsername(row.xUsername) || null : null,
-              timeMs: row.timeMs,
-              powersUsed: row.powersUsed,
-            },
-            replay: JSON.parse(row.replayJson!),
+            entry: entryMeta,
+            replay: JSON.parse(replayJson),
           }),
           {
             status: 200,
@@ -728,7 +799,7 @@ const server = Bun.serve({
       const cur = store.get(effectivePlayerId);
       let isNewBest = false;
       if (!cur) {
-        store.set(effectivePlayerId, {
+        const created: StoredEntry = {
           playerId: effectivePlayerId,
           entryId: makeEntryId(),
           name: finalName,
@@ -739,9 +810,12 @@ const server = Bun.serve({
           createdAt: now,
           updatedAt: now,
           replayJson,
-        });
+        };
+        store.set(effectivePlayerId, created);
+        archiveLocalEntry(created);
         isNewBest = true;
       } else if (verifiedTimeMs < cur.timeMs) {
+        archiveLocalEntry(cur);
         cur.entryId = makeEntryId();
         cur.name = finalName;
         cur.xUsername = xSession?.xUsername ?? null;
@@ -750,6 +824,7 @@ const server = Bun.serve({
         cur.powersUsed = powersUsed;
         cur.updatedAt = now;
         cur.replayJson = replayJson;
+        archiveLocalEntry(cur);
         isNewBest = true;
       } else {
         cur.name = finalName;

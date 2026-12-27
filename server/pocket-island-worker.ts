@@ -71,7 +71,8 @@ const MAX_TIME_MS = 3_600_000; // 1 hour ceiling
 const MAX_BODY_BYTES = 2048;
 const MAX_SCORE_BODY_BYTES = 32768; // accommodates compact replay log (28KB) + signed run token
 const MAX_INTERNAL_COMMIT_BYTES = 40960;
-const MAX_LEADERBOARD_ROWS = 1_000_000; // keep all scores & replays (1M rows ~1.5GB inside 5GB SQLite)
+const MAX_LEADERBOARD_ROWS = 1_000_000;
+const MAX_ARCHIVED_REPLAYS = 250_000; // keep all scores & replays (1M rows ~1.5GB inside 5GB SQLite)
 const RANK_BUCKET_MS = 250; // 250ms histogram buckets for O(1) exact rank queries at 50k+ rows
 const MAX_METRICS_PLAYERS = 25000;
 const PRUNE_EVERY_N_WRITES = 200;
@@ -416,6 +417,19 @@ export class PocketIslandRoom extends DurableObject<Env> {
       `CREATE INDEX IF NOT EXISTS idx_leaderboard_x_user_id ON leaderboard (x_user_id)`,
     );
     this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS replay_archive (
+        entry_id TEXT PRIMARY KEY,
+        player_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        x_username TEXT,
+        time_ms INTEGER NOT NULL,
+        powers_used INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        replay_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_replay_archive_created
+        ON replay_archive (created_at ASC);
+
       CREATE TABLE IF NOT EXISTS used_nonces (
         nonce TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
@@ -518,6 +532,16 @@ export class PocketIslandRoom extends DurableObject<Env> {
     }
   }
 
+  private archivePlayerReplay(playerId: string): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO replay_archive (entry_id, player_id, name, x_username, time_ms, powers_used, created_at, replay_json)
+       SELECT entry_id, player_id, name, x_username, time_ms, powers_used, updated_at, replay_json
+       FROM leaderboard
+       WHERE player_id = ? AND entry_id IS NOT NULL AND entry_id != '' AND replay_json IS NOT NULL AND replay_json != ''`,
+      playerId,
+    );
+  }
+
   private deduplicateXAccount(xId: string, keepPlayerId: string, xUsername: string): string {
     const rows = this.ctx.storage.sql
       .exec<{ player_id: string; time_ms: number }>(
@@ -529,6 +553,7 @@ export class PocketIslandRoom extends DurableObject<Env> {
     if (rows.length === 0) return keepPlayerId;
     const winnerId = rows[0]!.player_id;
     for (let i = 1; i < rows.length; i++) {
+      this.archivePlayerReplay(rows[i]!.player_id);
       this.adjustBucket(Number(rows[i]!.time_ms), -1);
       this.ctx.storage.sql.exec(`DELETE FROM leaderboard WHERE player_id = ?`, rows[i]!.player_id);
     }
@@ -625,9 +650,28 @@ export class PocketIslandRoom extends DurableObject<Env> {
         }
       });
     }
+    const arcCnt = Number(
+      this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM replay_archive`).one()?.cnt ?? 0,
+    );
+    const arcExcess = arcCnt - MAX_ARCHIVED_REPLAYS;
+    if (arcExcess > 0) {
+      this.ctx.storage.sql.exec(
+        `DELETE FROM replay_archive
+         WHERE entry_id IN (
+           SELECT entry_id FROM replay_archive ORDER BY created_at ASC LIMIT ?
+         )`,
+        arcExcess,
+      );
+    }
     // Safety valve: if large replays ever push SQLite past 4 GB (inside 5 GB free / 10 GB paid),
-    // strip replay_json from the slowest tail runs while keeping all scores intact.
+    // strip oldest archived replays first, then slowest leaderboard tail replays while keeping all scores intact.
     if (this.ctx.storage.sql.databaseSize > 4_000_000_000) {
+      this.ctx.storage.sql.exec(
+        `DELETE FROM replay_archive
+         WHERE entry_id IN (
+           SELECT entry_id FROM replay_archive ORDER BY created_at ASC LIMIT 5000
+         )`,
+      );
       this.ctx.storage.sql.exec(
         `UPDATE leaderboard SET replay_json = NULL
          WHERE player_id IN (
@@ -1099,8 +1143,28 @@ export class PocketIslandRoom extends DurableObject<Env> {
             entryId,
           )
           .toArray();
-        if (rows.length === 0) return jsonResponse({ ok: false, error: "Replay not found." }, 404);
-        const row = rows[0]!;
+        let row = rows[0];
+        if (!row) {
+          const archived = this.ctx.storage.sql
+            .exec<{
+              entry_id: string;
+              name: string;
+              x_username: string | null;
+              time_ms: number;
+              powers_used: number;
+              updated_at: number;
+              replay_json: string | null;
+            }>(
+              `SELECT entry_id, name, x_username, time_ms, powers_used, created_at AS updated_at, replay_json
+               FROM replay_archive
+               WHERE entry_id = ?
+               LIMIT 1`,
+              entryId,
+            )
+            .toArray();
+          row = archived[0];
+        }
+        if (!row) return jsonResponse({ ok: false, error: "Replay not found." }, 404);
         if (typeof row.replay_json !== "string" || row.replay_json.length === 0 || row.replay_json.length > MAX_REPLAY_JSON_BYTES) {
           return jsonResponse({ ok: false, error: "Replay not found." }, 404);
         }
@@ -1264,11 +1328,12 @@ export class PocketIslandRoom extends DurableObject<Env> {
       this.runBucketTx(() => {
         this.recordNonceUsed(nonce, now);
         if (existing.length === 0) {
+          const newEntryId = makeEntryId();
           this.ctx.storage.sql.exec(
             `INSERT INTO leaderboard (player_id, entry_id, name, x_username, x_user_id, time_ms, powers_used, created_at, updated_at, replay_json)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             effectivePlayerId,
-            makeEntryId(),
+            newEntryId,
             rawName,
             xUsername,
             xUserId,
@@ -1278,10 +1343,24 @@ export class PocketIslandRoom extends DurableObject<Env> {
             now,
             replayJson,
           );
+          this.ctx.storage.sql.exec(
+            `INSERT OR IGNORE INTO replay_archive (entry_id, player_id, name, x_username, time_ms, powers_used, created_at, replay_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            newEntryId,
+            effectivePlayerId,
+            rawName,
+            xUsername,
+            verifiedTimeMs,
+            verifiedPowersUsed,
+            now,
+            replayJson,
+          );
           this.adjustBucket(verifiedTimeMs, 1);
           isNewBest = true;
         } else if (verifiedTimeMs < Number(existing[0]!.time_ms)) {
           const oldTimeMs = Number(existing[0]!.time_ms);
+          // Preserve the superseded PB replay so any previously shared ?replay= link keeps working forever
+          this.archivePlayerReplay(effectivePlayerId);
           // Fresh entry_id on every new PB so /api/replay?id=<entryId> is immutable and safely cacheable
           const newEntryId = makeEntryId();
           this.ctx.storage.sql.exec(
@@ -1296,6 +1375,18 @@ export class PocketIslandRoom extends DurableObject<Env> {
             now,
             replayJson,
             effectivePlayerId,
+          );
+          this.ctx.storage.sql.exec(
+            `INSERT OR IGNORE INTO replay_archive (entry_id, player_id, name, x_username, time_ms, powers_used, created_at, replay_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            newEntryId,
+            effectivePlayerId,
+            rawName,
+            xUsername,
+            verifiedTimeMs,
+            verifiedPowersUsed,
+            now,
+            replayJson,
           );
           this.adjustBucket(oldTimeMs, -1);
           this.adjustBucket(verifiedTimeMs, 1);
