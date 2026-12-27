@@ -196,9 +196,9 @@ async function main() {
   const vortexVfx = createVortexVfx(gl);
   const lightningVfx = createLightningVfx(gl);
   const freezeVfx = createFreezeVfx(gl, models.ice);
-  const firestormVfx = createFirestormVfx(gl, volcanoSurface);
+  const firestormVfx = createFirestormVfx(gl, volcano);
   const spawnBeamVfx = createReinforceVfx(gl, models.banner);
-  const popSparks = createCombatSparksVfx(gl, volcanoSurface);
+  const popSparks = createCombatSparksVfx(gl, volcano);
   const targetReticle = createTargetReticle(gl, volcano.texture);
 
   const celebrationFx = createCelebrationFx(fxCanvas);
