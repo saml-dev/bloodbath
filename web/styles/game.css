@@ -163,14 +163,14 @@ canvas {
 .top-bar {
   position: fixed;
   top: var(--safe-top);
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
   z-index: 20;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  width: min(calc(100vw - var(--safe-left) - var(--safe-right)), 648px);
+  padding-inline: max(var(--safe-left), var(--safe-right));
   pointer-events: none;
 }
 
@@ -1275,9 +1275,16 @@ canvas {
   padding: 7px 10px 7px 13px !important;
   border-radius: 8px !important;
   background: rgba(9, 9, 9, 0.94) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  overflow: hidden !important;
   border: 1px solid #26262b !important;
   border-top: 2px solid #e11d38 !important;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.62) !important;
+}
+.pg-pill .score-row {
+  flex-wrap: nowrap !important;
+  gap: 10px;
 }
 .pg-pill::before {
   display: none !important;
@@ -1304,7 +1311,6 @@ canvas {
   height: 17px;
   color: #e11d38;
   flex-shrink: 0;
-  filter: url(#bs-ink-sm);
 }
 .pg-pill .chip-btn {
   border-radius: 6px;
