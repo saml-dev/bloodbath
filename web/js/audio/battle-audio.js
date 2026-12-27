@@ -2,7 +2,7 @@ const CLIPS = [
   'meteor-launch', 'meteor-impact', 'lightning',
   'tornado-cast', 'tornado-loop', 'tornado-end', 'firestorm', 'volcano', 'party',
   'rave-drop', 'void-open', 'void-loop', 'void-implode',
-  'deathray', 'beam-loop', 'beam-end', 'prism', 'blood-burst',
+  'deathray', 'beam-loop', 'prism', 'blood-burst',
   'slowmo-drop', 'title-slam', 'victory', 'splash', 'select',
 ];
 const MAX_VOICES = 20;
@@ -94,7 +94,7 @@ export function createBattleAudio() {
     if (!enabled || !ctx || loading.has(key) || buffers.has(key)) return;
     loading.add(key);
     try {
-      const response = await fetch(`./sfx/${key}.mp3?v=4`);
+      const response = await fetch(`./sfx/${key}.mp3?v=5`);
       if (!response.ok) {
         retryAfter.set(key, Date.now() + 5000);
         return;
@@ -302,10 +302,7 @@ export function createBattleAudio() {
     }
     beamActive = false;
     beamHoldUntil = 0;
-    setLoop('beam-loop', 0, 1, 0.08, 0.03);
-    if (enabled && !finished) {
-      play('beam-end', 0.56, { rate: vary(1, 0.04), pan: 0 });
-    }
+    setLoop('beam-loop', 0, 1, 0.09, 0.03);
   }
 
   function keepDeathRayAlive() {
@@ -346,7 +343,7 @@ export function createBattleAudio() {
     if (holeTimer > 0) {
       const charged = ((holeRaw >>> 9) & 7) === 1;
       const u = Math.max(0, Math.min(1, 1 - holeTimer / 75));
-      voidLevel = (charged ? 0.34 : 0.24) + u * (charged ? 0.24 : 0.18);
+      voidLevel = (charged ? 0.62 : 0.48) + u * (charged ? 0.34 : 0.32);
       voidRate = (charged ? 1.05 : 0.85) + u * (charged ? 0.50 : 0.42);
     } else {
       voidLevel = 0;
@@ -375,7 +372,7 @@ export function createBattleAudio() {
   function playBlackHole() {
     if (!enabled || finished) return;
     play('void-open', 0.78);
-    voidLevel = 0.24;
+    voidLevel = 0.48;
     voidRate = 0.85;
     syncLoops();
   }

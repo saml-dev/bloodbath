@@ -44,7 +44,7 @@ import { createReinforceVfx } from './vfx/reinforce-vfx.js?v=75';
 import { createCombatSparksVfx } from './vfx/combat-sparks-vfx.js?v=75';
 import { createTargetReticle } from './vfx/target-reticle.js?v=73';
 
-import { createBattleAudio } from './audio/battle-audio.js?v=78';
+import { createBattleAudio } from './audio/battle-audio.js?v=79';
 import { createPowerDock3D } from './ui/power-dock-3d.js?v=77';
 import { createCelebrationFx } from './ui/celebration-fx.js?v=68';
 import { createAnnihilatedFx } from './ui/annihilated-fx.js?v=75';
