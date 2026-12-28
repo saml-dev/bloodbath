@@ -25,7 +25,7 @@ const INITIAL_CAPACITY = 10000;
 const WORLD_SCALE = 1.5;
 const HEIGHT_SCALE_VAL = 16.5;
 const TARGET_WARRIOR_HEIGHT = 0.88;
-const LOD_SWITCH_DIST = 74.0;
+const LOD_SWITCH_DIST = 88.0;
 
 /**
  * Ultra-lean 50-triangle stylized LOD1 Pocket God islander for wide island overviews:
@@ -56,12 +56,14 @@ function buildLodWarriorGeometry() {
       }
     }
   }
-  // Crisp 40-triangle chibi islander LOD1 for wide island overviews (camDist > 74, ~5px tall):
-  // keeps vibrant tropical tunic, warm chibi head, dark hair trim, and colorful flower crown on top!
-  pushBox( 0.00,  0.27, 0.00, 0.175, 0.21,  0.14,  [0.95, 0.95, 0.95], 1); // festive tropical tunic
-  pushBox( 0.00,  0.60, 0.01, 0.175, 0.14,  0.17,  [0.91, 0.70, 0.52], 0); // warm chibi islander head
-  pushBox( 0.00,  0.74, -0.01,0.18,  0.055, 0.175, [0.24, 0.14, 0.09], 0); // dark island hair trim
-  pushBox( 0.00,  0.84, -0.01,0.145, 0.075, 0.145, [0.98, 0.98, 0.98], 1); // vibrant flower crown on top
+  // Crisp 50-triangle chibi islander LOD1 for wide island overviews (camDist > 88):
+  // matched to LOD0 height (0..1.0), warm hair cap, colorful flower headband, crown tuft, and tunic
+  // so zooming across the LOD boundary has zero color or vibe shift!
+  pushBox( 0.00,  0.34,  0.00,  0.17,  0.17,  0.15,  [0.94, 0.94, 0.93], 1); // tropical skirt/tunic
+  pushBox( 0.00,  0.64,  0.005, 0.18,  0.14,  0.165, [0.89, 0.67, 0.49], 0); // warm chibi head
+  pushBox( 0.00,  0.80, -0.004, 0.185, 0.04,  0.17,  [0.95, 0.95, 0.94], 1); // tropical flower headband
+  pushBox( 0.00,  0.865,-0.008, 0.145, 0.035, 0.135, [0.35, 0.23, 0.14], 0); // warm hair crown
+  pushBox( 0.00,  0.94,  0.005, 0.075, 0.055, 0.055, [0.97, 0.97, 0.96], 1); // flower/feather crown tuft
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(nrm),
@@ -465,7 +467,7 @@ void main() {
   }
 
   // Model yaw to face velocity (vx, vy) -> world (+vx, 0, +vy); model faces +Z
-  float yaw = (speed > 0.04) ? atan(vx, vy) : (phase - 3.14159265);
+  float yaw = (speed > 0.025) ? atan(vx, vy) : (phase - 3.14159265);
   mat3 mYaw = rotY(yaw);
 
   // Airborne head-over-heels 3D parabolic flight & tumbling spin!
@@ -489,8 +491,9 @@ void main() {
   // Exact 3D terrain height from simulation heightmap texture
   vec2 uv = clamp(vec2(gx, gy) * TEX_STEP, vec2(0.002), vec2(0.998));
   float rawH = texture(uHeightTex, uv).r;
-  // Swimmers & flying islanders stay cleanly above the turquoise sea surface (0.28 * HEIGHT_SCALE)!
-  float groundY = max(rawH, (isSwimming || isAirborne) ? 0.28 : 0.0) * HEIGHT_SCALE;
+  // Keep all islanders cleanly above the turquoise sea surface (0.28 * HEIGHT_SCALE) so coastal
+  // walkers never dip vertically into underwater terrain near the beach edge!
+  float groundY = max(rawH, 0.28) * HEIGHT_SCALE;
 
   vec2 xz = (vec2(gx, gy) - 32.0) * WORLD_SCALE;
   groundY = max(groundY, volcanoHeight(xz));
@@ -855,9 +858,12 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
   gl.uniform1i(gl.getUniformLocation(shadowProgram, 'uVolcano'), 1);
   gl.uniform1i(sLoc.uSurfaceTex, 2);
 
-  // Shared streaming instance buffer + pre-allocated alive-only compaction staging buffer (ZERO GC!)
+  // Shared streaming instance buffer + pre-allocated alive-only compaction & visual smoothing buffers (ZERO GC!)
   let capacity = INITIAL_CAPACITY;
   let aliveStaging = new Float32Array(capacity * STRIDE_FLOATS);
+  let visX = new Float32Array(capacity);
+  let visY = new Float32Array(capacity);
+  let visInit = new Uint8Array(capacity);
   let aliveCount = 0;
   const instanceBuf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuf);
@@ -946,32 +952,87 @@ export function createWarriors3D(gl, warriorGeom, volcanoTex = null) {
 
   /**
    * Compact alive warriors & upload ONLY when simulation actually stepped (30Hz, not 120Hz!).
-   * Eliminates 75% of GPU buffer churn and 100% of dead-warrior vertex processing!
+   * Grounded islanders use smoothed previous-to-current visual interpolation so shoreline
+   * boundary reversals never cause 30Hz sawtooth jitter or overshoot into the ocean.
    */
-  function syncAgents(agentsFloat, numAgents) {
+  function syncAgents(agentsFloat, numAgents, snapAll = false) {
     if (disposed || !agentsFloat) return 0;
     const maxFromBuf = (agentsFloat.length / STRIDE_FLOATS) | 0;
     const count = Math.min(numAgents | 0, maxFromBuf);
     if (count > capacity) {
       capacity = count;
       aliveStaging = new Float32Array(capacity * STRIDE_FLOATS);
+      visX = new Float32Array(capacity);
+      visY = new Float32Array(capacity);
+      visInit = new Uint8Array(capacity);
       gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuf);
       gl.bufferData(gl.ARRAY_BUFFER, capacity * STRIDE_BYTES, gl.STREAM_DRAW);
     }
 
+    const forceSnap = snapAll || count === 1;
     let out = 0;
     for (let i = 0; i < count; i++) {
       const src = i * 8;
-      if (agentsFloat[src + 6] > 0.5) {
-        aliveStaging[out]     = agentsFloat[src];
-        aliveStaging[out + 1] = agentsFloat[src + 1];
-        aliveStaging[out + 2] = agentsFloat[src + 2];
-        aliveStaging[out + 3] = agentsFloat[src + 3];
+      const alive = agentsFloat[src + 6];
+      if (alive > 0.5) {
+        const x = agentsFloat[src];
+        const y = agentsFloat[src + 1];
+        const vx = agentsFloat[src + 2];
+        const vy = agentsFloat[src + 3];
+        const state = Math.round(agentsFloat[src + 5]);
+
+        if (state === 4) {
+          // Airborne: keep exact sim position & velocity for crisp parabolic flight + airLift,
+          // and record end-of-tick extrapolated landing point so touchdown continues seamlessly.
+          visX[i] = forceSnap ? x : Math.max(1.0, Math.min(63.0, x + vx));
+          visY[i] = forceSnap ? y : Math.max(1.0, Math.min(63.0, y + vy));
+          visInit[i] = 1;
+          aliveStaging[out]     = x;
+          aliveStaging[out + 1] = y;
+          aliveStaging[out + 2] = vx;
+          aliveStaging[out + 3] = vy;
+        } else if (state === 3 || forceSnap || !visInit[i]) {
+          // Frozen, newly spawned, or explicit reset/slow-mo single victim: snap cleanly.
+          visX[i] = x;
+          visY[i] = y;
+          visInit[i] = 1;
+          aliveStaging[out]     = x;
+          aliveStaging[out + 1] = y;
+          aliveStaging[out + 2] = 0;
+          aliveStaging[out + 3] = 0;
+        } else {
+          const dx = x - visX[i];
+          const dy = y - visY[i];
+          if (dx * dx + dy * dy > 2.25) {
+            // Teleport / world reset without snap flag
+            visX[i] = x;
+            visY[i] = y;
+            aliveStaging[out]     = x;
+            aliveStaging[out + 1] = y;
+            aliveStaging[out + 2] = 0;
+            aliveStaging[out + 3] = 0;
+          } else {
+            const px = visX[i];
+            const py = visY[i];
+            // Gentle low-pass damping eliminates 15Hz shoreline bounce while keeping sprinting responsive.
+            const alpha = (state === 2 || state === 6) ? 0.55 : 0.25;
+            const nx = px + dx * alpha;
+            const ny = py + dy * alpha;
+            visX[i] = nx;
+            visY[i] = ny;
+            aliveStaging[out]     = px;
+            aliveStaging[out + 1] = py;
+            aliveStaging[out + 2] = nx - px;
+            aliveStaging[out + 3] = ny - py;
+          }
+        }
         aliveStaging[out + 4] = agentsFloat[src + 4];
         aliveStaging[out + 5] = agentsFloat[src + 5];
-        aliveStaging[out + 6] = agentsFloat[src + 6];
+        aliveStaging[out + 6] = alive;
         aliveStaging[out + 7] = agentsFloat[src + 7];
         out += 8;
+      } else {
+        visInit[i] = 0;
       }
     }
     aliveCount = out >>> 3;

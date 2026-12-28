@@ -14,7 +14,7 @@ import {
   projectPoint,
 } from './engine/math3d.js?v=56';
 
-import { buildIslanderGeometry } from './models/islander-model.js';
+import { buildIslanderGeometry } from './models/islander-model.js?v=85';
 import { buildTikiTotemGeometry } from './models/tiki-totem-model.js';
 import { buildCottageGeometry } from './models/cottage-model.js';
 import { buildPineTreeGeometry } from './models/pine-tree-model.js';
@@ -29,7 +29,7 @@ import { buildBannerGeometry } from './models/banner-flag-model.js';
 import { createSharedNoiseTexture } from './engine/noise-tex.js?v=73';
 import { createTerrain3D } from './engine/terrain-3d.js?v=73';
 import { createWaterSky3D } from './engine/water-sky-3d.js?v=75';
-import { createWarriors3D } from './engine/warriors-3d.js?v=73';
+import { createWarriors3D } from './engine/warriors-3d.js?v=85';
 import { createProps3D } from './engine/props-3d.js?v=73';
 import { createCamera3D } from './engine/camera-3d.js?v=78';
 
@@ -1162,7 +1162,7 @@ async function main() {
     terrain.updateTextures(grid);
     firestormVfx.syncFromGrid(grid);
     props.syncFromGrid(grid, tickVal);
-    islanders.syncAgents(agents, NUM_AGENTS);
+    islanders.syncAgents(agents, NUM_AGENTS, true);
     popSparks.reset(agents, NUM_AGENTS);
     terrainDirty = false;
     propsDirty = false;
@@ -1760,7 +1760,7 @@ async function main() {
   // Sync initial terrain, props & living islanders
   terrain.updateTextures(sim.views().grid);
   props.syncFromGrid(sim.views().grid, 0);
-  islanders.syncAgents(sim.views().agents, NUM_AGENTS);
+  islanders.syncAgents(sim.views().agents, NUM_AGENTS, true);
   popSparks.reset(sim.views().agents, NUM_AGENTS);
   if (aliveEl) {
     lastAliveStr = (sim.views().meta[3] >>> 0).toLocaleString('en-US');
@@ -1949,7 +1949,7 @@ async function main() {
       }
       if (!finishState.burst && elapsed >= 1120) {
         finishState.burst = true;
-        islanders.syncAgents(sim.views().agents, NUM_AGENTS);
+        islanders.syncAgents(sim.views().agents, NUM_AGENTS, true);
         const { wx, wy, wz } = finishState.killPos;
         const gx = wx / WORLD_SCALE + 32, gy = wz / WORLD_SCALE + 32;
         // The blast only scatters beyond the crater rim. Saturate the four

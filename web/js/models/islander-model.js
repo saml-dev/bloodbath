@@ -211,8 +211,8 @@ export function buildIslanderGeometry() {
   const SKIN_HAND = [0.91, 0.70, 0.52];
   const SANDAL_SOLE = [0.46, 0.31, 0.18];
   const SASH_TAN = [0.76, 0.59, 0.37];
-  const HAIR_DARK = [0.24, 0.15, 0.09];
-  const HAIR_MID = [0.33, 0.21, 0.13];
+  const HAIR_DARK = [0.30, 0.19, 0.12];
+  const HAIR_MID = [0.39, 0.26, 0.16];
   const EYE_DARK = [0.09, 0.07, 0.07];
   const EYE_SHINE = [0.99, 0.99, 0.99];
   const BLUSH = [0.95, 0.56, 0.50];
@@ -432,19 +432,37 @@ export function buildIslanderGeometry() {
   m.addPlume(hairPeak, hairApex, (i) => (i % 2 === 0 ? HAIR_MID : HAIR_DARK), 0);
 
   // ---------------------------------------------------------------------------
-  // 8. Tropical flower / feather crown accent (partId = 1, near-white for tint)
-  //    y: 0.845 .. 1.000
+  // 8. Tropical flower headband / lei ring + fuller feather crown (partId = 1)
+  //    y: 0.765 .. 1.000 — strictly outside head & hair on all faces
   // ---------------------------------------------------------------------------
+  const bandLow = m.hexRing(0.765, 0.224, 0.204, -0.002);
+  const bandHigh = m.hexRing(0.832, 0.206, 0.186, -0.002);
+  const bandTop = m.hexRing(0.846, 0.154, 0.142, -0.009);
+  m.addRingBand(
+    bandLow,
+    bandHigh,
+    (i) => (i % 2 === 0 ? TINT_HIGH : TINT_MID),
+    1,
+    [0, 0.798, -0.002],
+  );
+  m.addRingBand(
+    bandHigh,
+    bandTop,
+    (i) => (i % 2 === 0 ? TINT_HIGH : TINT_MID),
+    1,
+    [0, 0.810, -0.005],
+  );
+
   // Center tall plume reaching exact y = 1.000
   const centerBase = [
-    [-0.026, 0.848, 0.036],
-    [0.026, 0.848, 0.036],
-    [0.024, 0.848, -0.012],
-    [-0.024, 0.848, -0.012],
+    [-0.044, 0.848, 0.044],
+    [0.044, 0.848, 0.044],
+    [0.040, 0.848, -0.024],
+    [-0.040, 0.848, -0.024],
   ];
   m.addPlume(
     centerBase,
-    [0.0, 1.0, 0.022],
+    [0.0, 1.0, 0.018],
     (i) => (i === 0 ? TINT_HIGH : i === 2 ? TINT_LOW : TINT_MID),
     1,
   );
@@ -453,14 +471,14 @@ export function buildIslanderGeometry() {
   for (const side of [-1, 1]) {
     const s = side;
     const petalBase = [
-      [s * 0.016, 0.845, 0.038],
-      [s * 0.068, 0.840, 0.022],
-      [s * 0.062, 0.840, -0.018],
-      [s * 0.014, 0.845, -0.008],
+      [s * 0.022, 0.845, 0.046],
+      [s * 0.092, 0.838, 0.028],
+      [s * 0.084, 0.838, -0.026],
+      [s * 0.018, 0.845, -0.014],
     ];
     m.addPlume(
       petalBase,
-      [s * 0.118, 0.952, 0.012],
+      [s * 0.145, 0.958, 0.010],
       (i) => (i === 0 || i === 1 ? TINT_HIGH : TINT_MID),
       1,
     );
