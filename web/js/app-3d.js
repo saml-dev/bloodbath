@@ -173,7 +173,7 @@ async function main() {
   let initialToken = null;
   try {
     [sim, initialToken] = await Promise.all([
-      loadBattleWasm('./civ.wasm?v=81'),
+      loadBattleWasm('./civ.wasm?v=82'),
       fetchRunToken(),
     ]);
   } catch {

@@ -65,7 +65,7 @@ interface LeaderboardCache {
   tenthMs: number | null;
 }
 
-const LEADERBOARD_SINGLETON = "leaderboard-v10";
+const LEADERBOARD_SINGLETON = "leaderboard-v11";
 const MIN_TIME_MS = 1200; // 1.2s anti-cheat floor for 10,000 -> 0
 const MAX_TIME_MS = 3_600_000; // 1 hour ceiling
 const MAX_BODY_BYTES = 2048;

@@ -101,6 +101,8 @@ pub const PWR_DEATHRAY: u32 = 10 // Orbital plasma beam — drag to carve & refr
 pub const SEA_LEVEL: f32 = 0.28f32
 pub const DEEP_WATER_LEVEL: f32 = 0.17f32
 pub const VOLCANO_LEVEL: f32 = 0.80f32
+pub const VOLCANO_BLOCK_R: f32 = 7.15f32
+pub const VOLCANO_BLOCK_R2: f32 = 51.1225f32
 pub const INIT_ISLANDERS: u64 = 10000
 
 pub const ST_CHILL: f32 = 0.0f32
@@ -148,6 +150,57 @@ priv fn max_f(a: f32, b: f32) -> f32 {
 @inline
 priv fn min_f(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
+}
+
+@inline
+priv fn in_volcano(x: f32, y: f32) -> bool {
+    let dx = x - 32.0f32
+    let dy = y - 32.0f32
+    dx * dx + dy * dy < VOLCANO_BLOCK_R2
+}
+
+@inline
+priv fn push_outside_volcano(x: f32, y: f32, fallback_ang: f32) -> (f32, f32) {
+    let dx = x - 32.0f32
+    let dy = y - 32.0f32
+    let d2 = dx * dx + dy * dy
+    if d2 >= VOLCANO_BLOCK_R2 {
+        return (x, y)
+    }
+    let ux: f32 = 0.0f32
+    let uy: f32 = 0.0f32
+    if d2 < 0.001f32 {
+        ux = std.f32.cos(fallback_ang)
+        uy = std.f32.sin(fallback_ang)
+    } else {
+        let inv = 1.0f32 / std.f32.sqrt(d2)
+        ux = dx * inv
+        uy = dy * inv
+    }
+    let out_r = VOLCANO_BLOCK_R + 0.15f32
+    (clamp_f(32.0f32 + ux * out_r, 3.5f32, 60.5f32),
+     clamp_f(32.0f32 + uy * out_r, 3.5f32, 60.5f32))
+}
+
+@inline
+priv fn strip_inward_volcano_vel(x: f32, y: f32, vx: f32, vy: f32) -> (f32, f32) {
+    let dx = x - 32.0f32
+    let dy = y - 32.0f32
+    let d2 = dx * dx + dy * dy
+    // Guard within ~1 max tick step of the rim so warriors-3d.js sub-tick extrapolation
+    // (x + vx * subTick) never crosses inside VOLCANO_BLOCK_R.
+    if d2 < 0.001f32 || d2 >= 62.0f32 {
+        return (vx, vy)
+    }
+    let inv = 1.0f32 / std.f32.sqrt(d2)
+    let ux = dx * inv
+    let uy = dy * inv
+    let vn = vx * ux + vy * uy
+    if vn < 0.0f32 {
+        (vx - ux * vn, vy - uy * vn)
+    } else {
+        (vx, vy)
+    }
 }
 
 @overflow(wrap)
@@ -427,7 +480,7 @@ pub fn init_world(
             fy = clamp_f(village_y(v) + std.f32.sin(ang) * rad, 4.0f32, 60.0f32)
         } else {
             let ang = u_ang * 6.2831853f32
-            let rad = 5.5f32 + std.f32.sqrt(u_rad) * 21.5f32
+            let rad = (VOLCANO_BLOCK_R + 0.4f32) + std.f32.sqrt(u_rad) * 19.5f32
             fx = clamp_f(32.0f32 + std.f32.cos(ang) * rad, 4.0f32, 60.0f32)
             fy = clamp_f(32.0f32 + std.f32.sin(ang) * rad, 4.0f32, 60.0f32)
         }
@@ -435,7 +488,7 @@ pub fn init_world(
         let gx = clamp_u64(fx.to_i64(), 0, 63)
         let gy = clamp_u64(fy.to_i64(), 0, 63)
         let h = grid[(gy * GRID_W + gx) * CELL_STRIDE + G_HEIGHT]
-        if h <= SEA_LEVEL + 0.06f32 || h >= VOLCANO_LEVEL {
+        if h <= SEA_LEVEL + 0.06f32 || h >= VOLCANO_LEVEL || in_volcano(fx, fy) {
             let v = (i >> 1) & 3
             let ang2 = u_tag * 6.2831853f32
             let rad2 = 1.0f32 + u_rad * 3.8f32
@@ -500,10 +553,14 @@ pub fn apply_power(
                 rng = r2
                 let ang = u1 * 6.2831853f32
                 let rad = std.f32.sqrt(u2) * 3.8f32
-                agents[ab + A_X] = clamp_f(px + std.f32.cos(ang) * rad, 4.0f32, 60.0f32)
-                agents[ab + A_Y] = clamp_f(py + std.f32.sin(ang) * rad, 4.0f32, 60.0f32)
-                agents[ab + A_VX] = std.f32.cos(ang) * 0.14f32
-                agents[ab + A_VY] = std.f32.sin(ang) * 0.14f32
+                let raw_sx = clamp_f(px + std.f32.cos(ang) * rad, 4.0f32, 60.0f32)
+                let raw_sy = clamp_f(py + std.f32.sin(ang) * rad, 4.0f32, 60.0f32)
+                let (sx, sy) = push_outside_volcano(raw_sx, raw_sy, ang)
+                let (svx, svy) = strip_inward_volcano_vel(sx, sy, std.f32.cos(ang) * 0.14f32, std.f32.sin(ang) * 0.14f32)
+                agents[ab + A_X] = sx
+                agents[ab + A_Y] = sy
+                agents[ab + A_VX] = svx
+                agents[ab + A_VY] = svy
                 agents[ab + A_STYLE] = ((i + meta[M_TICK].to_u64()) % 6).to_f32()
                 agents[ab + A_STATE] = ST_DANCE
                 agents[ab + A_ALIVE] = 1.0f32
@@ -754,6 +811,9 @@ pub fn apply_power(
                     pops += 1u32
                     if st_cur == ST_FROZEN { shatters += 1u32 }
                 } else {
+                    let (fx_out, fy_out) = push_outside_volcano(agents[ab + A_X], agents[ab + A_Y], agents[ab + A_TAG] * 6.2831853f32)
+                    agents[ab + A_X] = fx_out
+                    agents[ab + A_Y] = fy_out
                     agents[ab + A_STATE] = ST_FROZEN
                     agents[ab + A_ALIVE] = 1.0f32
                     agents[ab + A_VX] = 0.0f32
@@ -856,8 +916,12 @@ pub fn apply_power(
                     agents[ab + A_ALIVE] = 0.0f32
                     agents[ab + A_STATE] = ST_JUST_POPPED
                     pops += 1u32
-                } else if d2 < 58.0f32 {
+                } else if d2 < 58.0f32 && !(agents[ab + A_STATE] == ST_AIRBORNE && in_volcano(agents[ab + A_X], agents[ab + A_Y])) {
                     agents[ab + A_STATE] = ST_ON_FIRE
+                    agents[ab + A_ALIVE] = 1.0f32
+                    let (fv_x, fv_y) = strip_inward_volcano_vel(agents[ab + A_X], agents[ab + A_Y], agents[ab + A_VX], agents[ab + A_VY])
+                    agents[ab + A_VX] = fv_x
+                    agents[ab + A_VY] = fv_y
                 }
             }
         }
@@ -933,8 +997,12 @@ pub fn apply_power(
                 agents[ab + A_STATE] = ST_JUST_POPPED
                 kills += 1u32
                 if is_ice { shatters += 1u32 }
-            } else if d2 < 30.0f32 {
+            } else if d2 < 30.0f32 && !(agents[ab + A_STATE] == ST_AIRBORNE && in_volcano(agents[ab + A_X], agents[ab + A_Y])) {
                 agents[ab + A_STATE] = ST_ON_FIRE
+                agents[ab + A_ALIVE] = 1.0f32
+                let (dv_x, dv_y) = strip_inward_volcano_vel(agents[ab + A_X], agents[ab + A_Y], agents[ab + A_VX], agents[ab + A_VY])
+                agents[ab + A_VX] = dv_x
+                agents[ab + A_VY] = dv_y
             }
         }
 
@@ -1389,8 +1457,11 @@ pub fn step_world(
                         }
                         if ve == VELEM_ICE {
                             // Blizzardnado ejects frozen ice pops instead of flinging them unfrozen!
-                            ax = clamp_f(ax + rx * 1.4f32, 1.5f32, 62.5f32)
-                            ay = clamp_f(ay + ry * 1.4f32, 1.5f32, 62.5f32)
+                            let raw_ix = clamp_f(ax + rx * 1.4f32, 1.5f32, 62.5f32)
+                            let raw_iy = clamp_f(ay + ry * 1.4f32, 1.5f32, 62.5f32)
+                            let (ix, iy) = push_outside_volcano(raw_ix, raw_iy, tag * 6.2831853f32)
+                            ax = ix
+                            ay = iy
                             agents[ab + A_X] = ax
                             agents[ab + A_Y] = ay
                             agents[ab + A_VX] = 0.0f32
@@ -1461,10 +1532,20 @@ pub fn step_world(
                 } else if bd2 < 64.0f32 {
                     let dist = std.f32.sqrt(bd2 + 0.1f32)
                     let inv = 1.0f32 / dist
-                    agents[ab + A_VX] = -bdx * inv * 0.42f32
-                    agents[ab + A_VY] = -bdy * inv * 0.42f32
-                    agents[ab + A_STATE] = if bh_elem == 1u32 { ST_ON_FIRE } else { ST_AIRBORNE }
-                    agents[ab + A_ALIVE] = if bh_elem == 1u32 { 1.0f32 } else { 1.0f32 + 0.12f32 }
+                    let ivx = -bdx * inv * 0.42f32
+                    let ivy = -bdy * inv * 0.42f32
+                    if bh_elem == 1u32 && !in_volcano(ax, ay) {
+                        let (svx, svy) = strip_inward_volcano_vel(ax, ay, ivx, ivy)
+                        agents[ab + A_VX] = svx
+                        agents[ab + A_VY] = svy
+                        agents[ab + A_STATE] = ST_ON_FIRE
+                        agents[ab + A_ALIVE] = 1.0f32
+                    } else {
+                        agents[ab + A_VX] = ivx
+                        agents[ab + A_VY] = ivy
+                        agents[ab + A_STATE] = ST_AIRBORNE
+                        agents[ab + A_ALIVE] = 1.0f32 + 0.12f32
+                    }
                     continue
                 }
             } else if bd2 < 156.0f32 {
@@ -1479,12 +1560,14 @@ pub fn step_world(
                 let swirl = 0.20f32 + prox * 0.24f32
                 vx = vx * 0.68f32 + (rx * pull - ry * swirl) * 0.32f32
                 vy = vy * 0.68f32 + (ry * pull + rx * swirl) * 0.32f32
-                let nx = clamp_f(ax + vx, 2.5f32, 61.5f32)
-                let ny = clamp_f(ay + vy, 2.5f32, 61.5f32)
+                let raw_bx = clamp_f(ax + vx, 2.5f32, 61.5f32)
+                let raw_by = clamp_f(ay + vy, 2.5f32, 61.5f32)
+                let (nx, ny) = push_outside_volcano(raw_bx, raw_by, tag * 6.2831853f32)
+                let (bvx, bvy) = strip_inward_volcano_vel(nx, ny, vx, vy)
                 agents[ab + A_X] = nx
                 agents[ab + A_Y] = ny
-                agents[ab + A_VX] = vx
-                agents[ab + A_VY] = vy
+                agents[ab + A_VX] = bvx
+                agents[ab + A_VY] = bvy
                 if bh_elem == 1u32 && bd2 < 32.0f32 {
                     agents[ab + A_STATE] = ST_ON_FIRE
                 } else if st != ST_ON_FIRE {
@@ -1540,6 +1623,34 @@ pub fn step_world(
                 continue
             }
             if next_z <= 0.0f32 {
+                if in_volcano(nx, ny) {
+                    // Tumble down off the steep volcano cone instead of landing on the rock/lava
+                    let vdx = nx - 32.0f32
+                    let vdy = ny - 32.0f32
+                    let vd2 = vdx * vdx + vdy * vdy
+                    let ux: f32 = 0.0f32
+                    let uy: f32 = 0.0f32
+                    if vd2 < 0.001f32 {
+                        let fa = tag * 6.2831853f32
+                        ux = std.f32.cos(fa)
+                        uy = std.f32.sin(fa)
+                    } else {
+                        let vinv = 1.0f32 / std.f32.sqrt(vd2)
+                        ux = vdx * vinv
+                        uy = vdy * vinv
+                    }
+                    vx = ux * 0.48f32
+                    vy = uy * 0.48f32
+                    nx = clamp_f(nx + ux * 0.35f32, 1.5f32, 62.5f32)
+                    ny = clamp_f(ny + uy * 0.35f32, 1.5f32, 62.5f32)
+                    agents[ab + A_ALIVE] = 1.0f32 + 0.35f32
+                    agents[ab + A_X] = nx
+                    agents[ab + A_Y] = ny
+                    agents[ab + A_VX] = vx
+                    agents[ab + A_VY] = vy
+                    agents[ab + A_STATE] = ST_AIRBORNE
+                    continue
+                }
                 let ngx = clamp_u64(nx.to_i64(), 0, 63)
                 let ngy = clamp_u64(ny.to_i64(), 0, 63)
                 let lh = grid[(ngy * GRID_W + ngx) * CELL_STRIDE + G_HEIGHT]
@@ -1587,6 +1698,13 @@ pub fn step_world(
 
         if st == ST_ON_FIRE {
             cnt_panicking += 1u32
+            if in_volcano(ax, ay) {
+                let (ox, oy) = push_outside_volcano(ax, ay, tag * 6.2831853f32)
+                ax = ox
+                ay = oy
+                agents[ab + A_X] = ax
+                agents[ab + A_Y] = ay
+            }
             // If they reach the ocean beach, SPLASH — fire extinguished!
             if c_h <= SEA_LEVEL + 0.025f32 {
                 st = ST_SWIM
@@ -1612,10 +1730,14 @@ pub fn step_world(
                 let dy = std.f32.sin(spin_a)
                 vx = vx * 0.65f32 + dx * 0.12f32 * 0.35f32
                 vy = vy * 0.65f32 + dy * 0.12f32 * 0.35f32
-                agents[ab + A_X] = clamp_f(ax + vx, 2.5f32, 61.5f32)
-                agents[ab + A_Y] = clamp_f(ay + vy, 2.5f32, 61.5f32)
-                agents[ab + A_VX] = vx
-                agents[ab + A_VY] = vy
+                let raw_fx = clamp_f(ax + vx, 2.5f32, 61.5f32)
+                let raw_fy = clamp_f(ay + vy, 2.5f32, 61.5f32)
+                let (fx_out, fy_out) = push_outside_volcano(raw_fx, raw_fy, tag * 6.2831853f32)
+                let (fvx, fvy) = strip_inward_volcano_vel(fx_out, fy_out, vx, vy)
+                agents[ab + A_X] = fx_out
+                agents[ab + A_Y] = fy_out
+                agents[ab + A_VX] = fvx
+                agents[ab + A_VY] = fvy
                 agents[ab + A_STATE] = st
                 continue
             }
@@ -1734,7 +1856,7 @@ pub fn step_world(
                 // Far away islanders continue independent random strolling
                 let epoch = ((tick + (i * 37).to_u32()) / 260u32).to_i64()
                 let wa = hash2d(i.to_i64(), epoch, 0x4f2du32) * 6.2831853f32
-                let wr = 4.5f32 + std.f32.sqrt(hash2d(i.to_i64(), epoch + 77, 0x7c1bu32)) * 22.0f32
+                let wr = (VOLCANO_BLOCK_R + 0.6f32) + std.f32.sqrt(hash2d(i.to_i64(), epoch + 77, 0x7c1bu32)) * 19.0f32
                 tx = clamp_f(32.0f32 + std.f32.cos(wa) * wr, 5.0f32, 59.0f32)
                 ty = clamp_f(32.0f32 + std.f32.sin(wa) * wr, 5.0f32, 59.0f32)
                 if st == ST_DANCE { cnt_dancing += 1u32 }
@@ -1777,7 +1899,7 @@ pub fn step_world(
             } else {
                 // Free-roaming across any random sunny hillside or sandy beach on the entire island!
                 let wa = hash2d(i.to_i64(), epoch, 0x4f2du32) * 6.2831853f32
-                let wr = 5.0f32 + std.f32.sqrt(hash2d(i.to_i64(), epoch + 77, 0x7c1bu32)) * 21.5f32
+                let wr = (VOLCANO_BLOCK_R + 0.6f32) + std.f32.sqrt(hash2d(i.to_i64(), epoch + 77, 0x7c1bu32)) * 19.0f32
                 tx = clamp_f(32.0f32 + std.f32.cos(wa) * wr, 5.0f32, 59.0f32)
                 ty = clamp_f(32.0f32 + std.f32.sin(wa) * wr, 5.0f32, 59.0f32)
                 st = ST_CHILL
@@ -1806,13 +1928,35 @@ pub fn step_world(
         vx = vx * (1.0f32 - steer_blend) + (dx * speed + jit_x) * steer_blend
         vy = vy * (1.0f32 - steer_blend) + (dy * speed + jit_y) * steer_blend
 
+        // Smoothly flow around the volcano base instead of walking into or bunching on the rock slope
+        let vdx_c = ax - 32.0f32
+        let vdy_c = ay - 32.0f32
+        let vd2_c = vdx_c * vdx_c + vdy_c * vdy_c
+        if vd2_c < 86.0f32 && vd2_c > 0.001f32 {
+            let vdist_c = std.f32.sqrt(vd2_c)
+            let urx = vdx_c / vdist_c
+            let ury = vdy_c / vdist_c
+            let vn = vx * urx + vy * ury
+            if vn < 0.0f32 {
+                let prox = clamp_f((9.27f32 - vdist_c) / (9.27f32 - VOLCANO_BLOCK_R), 0.0f32, 1.0f32)
+                let push_w = prox * prox
+                let cross_t = urx * (ty - ay) - ury * (tx - ax)
+                let side = if cross_t > 0.25f32 { 1.0f32 } else if cross_t < -0.25f32 { -1.0f32 } else if (i & 1) == 0 { 1.0f32 } else { -1.0f32 }
+                let tang_x = -ury * side
+                let tang_y = urx * side
+                vx = vx - urx * vn * push_w + tang_x * (-vn) * push_w * 0.85f32
+                vy = vy - ury * vn * push_w + tang_y * (-vn) * push_w * 0.85f32
+            }
+        }
+
         let nx = clamp_f(ax + vx, 3.5f32, 60.5f32)
         let ny = clamp_f(ay + vy, 3.5f32, 60.5f32)
         let ngx = clamp_u64(nx.to_i64(), 0, 63)
         let ngy = clamp_u64(ny.to_i64(), 0, 63)
         let nh = grid[(ngy * GRID_W + ngx) * CELL_STRIDE + G_HEIGHT]
+        let n_volc = in_volcano(nx, ny)
 
-        if nh > SEA_LEVEL && nh < VOLCANO_LEVEL {
+        if nh > SEA_LEVEL && nh < VOLCANO_LEVEL && !n_volc {
             ax = nx
             ay = ny
         } else {
@@ -1821,17 +1965,25 @@ pub fn step_world(
             let agx = clamp_u64(alt_x.to_i64(), 0, 63)
             let agy = clamp_u64(alt_y.to_i64(), 0, 63)
             let ah = grid[(agy * GRID_W + agx) * CELL_STRIDE + G_HEIGHT]
-            if ah > SEA_LEVEL && ah < VOLCANO_LEVEL {
+            if ah > SEA_LEVEL && ah < VOLCANO_LEVEL && !in_volcano(alt_x, alt_y) {
                 ax = alt_x
                 ay = alt_y
             } else {
-                let px_dir = if nh <= SEA_LEVEL { 32.0f32 - ax } else { ax - 32.0f32 }
-                let py_dir = if nh <= SEA_LEVEL { 32.0f32 - ay } else { ay - 32.0f32 }
+                let px_dir = if nh <= SEA_LEVEL && !n_volc { 32.0f32 - ax } else { ax - 32.0f32 }
+                let py_dir = if nh <= SEA_LEVEL && !n_volc { 32.0f32 - ay } else { ay - 32.0f32 }
                 let pinv = 1.0f32 / std.f32.sqrt(px_dir * px_dir + py_dir * py_dir + 0.1f32)
                 ax = clamp_f(ax + px_dir * pinv * 0.14f32, 3.5f32, 60.5f32)
                 ay = clamp_f(ay + py_dir * pinv * 0.14f32, 3.5f32, 60.5f32)
             }
         }
+        if in_volcano(ax, ay) {
+            let (ox, oy) = push_outside_volcano(ax, ay, tag * 6.2831853f32)
+            ax = ox
+            ay = oy
+        }
+        let (svx, svy) = strip_inward_volcano_vel(ax, ay, vx, vy)
+        vx = svx
+        vy = svy
 
         agents[ab + A_X] = ax
         agents[ab + A_Y] = ay
@@ -2071,4 +2223,51 @@ test "blizzardnado freezes prism beam drains tornado and volcano kills inner rin
     assert m[M_PARTY_BASE] == 480u32
     assert m[M_PARTY_BASE + 1] == 4200u32
     assert m[M_PARTY_BASE + 3] == 0u32
+}
+
+test "islanders never spawn or walk onto the volcano" {
+    let m: [u32; 512] = [0u32; 512]
+    let g: [f32; 16384] = [0.0f32; 16384]
+    let a: [f32; 8000] = [0.0f32; 8000]
+
+    assert init_world(mut m, mut g, mut a, 1000u32, 4242u32) == 1u32
+    for i in 0..1000u64 {
+        let ab = i * AGENT_STRIDE
+        if a[ab + A_ALIVE] > 0.0f32 {
+            assert !in_volcano(a[ab + A_X], a[ab + A_Y])
+        }
+    }
+
+    // Stress every power around/on the volcano (Party, Spawn, Tornado, Meteor, Plasma BH + implosion,
+    // Death Ray, Freeze) and verify EVERY tick that no grounded villager stands on or extrapolates onto it.
+    let _ = apply_power(mut m, mut g, mut a, PWR_PARTY, 0u32, 32.0f32, 32.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_SPAWN, 0u32, 32.0f32, 32.0f32)
+    for t in 0..200u64 {
+        if t == 20 {
+            let _ = apply_power(mut m, mut g, mut a, PWR_VORTEX, 0u32, 30.0f32, 32.0f32)
+        }
+        if t == 40 {
+            let _ = apply_power(mut m, mut g, mut a, PWR_METEOR, 0u32, 23.0f32, 32.0f32)
+        }
+        if t == 60 {
+            let _ = apply_power(mut m, mut g, mut a, PWR_BLACKHOLE, 0u32, 32.0f32, 32.0f32)
+            let _ = apply_power(mut m, mut g, mut a, PWR_METEOR, 0u32, 32.0f32, 32.0f32)
+        }
+        if t == 95 {
+            let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 32.0f32, 32.0f32)
+        }
+        if t == 120 {
+            let _ = apply_power(mut m, mut g, mut a, PWR_FREEZE, 0u32, 32.0f32, 32.0f32)
+        }
+        let _ = step_world(mut m, mut g, mut a)
+        for i in 0..1000u64 {
+            let ab = i * AGENT_STRIDE
+            if a[ab + A_ALIVE] > 0.0f32 && a[ab + A_STATE] != ST_AIRBORNE {
+                let x = a[ab + A_X]
+                let y = a[ab + A_Y]
+                assert !in_volcano(x, y)
+                assert !in_volcano(x + a[ab + A_VX], y + a[ab + A_VY])
+            }
+        }
+    }
 }
