@@ -1124,7 +1124,7 @@ async function main() {
       }
     }
     if (techStats && viewW > 1320) {
-      const techStr = `${lastAliveStr || alive.toLocaleString('en-US')} · ${stepMs.toFixed(2)}ms · ${Math.round(fps)}fps · 16KB`;
+      const techStr = `${lastAliveStr || alive.toLocaleString('en-US')} · ${stepMs.toFixed(2)}ms · ${Math.round(fps)}fps · 18KB`;
       if (techStr !== lastTechStr) {
         lastTechStr = techStr;
         techStats.textContent = techStr;
@@ -1171,19 +1171,64 @@ async function main() {
     lastTimerStr = '';
   }
 
-  function resize() {
-    viewW = window.innerWidth;
-    viewH = window.innerHeight;
-    dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    glCanvas.width = Math.max(1, Math.floor(viewW * dpr));
-    glCanvas.height = Math.max(1, Math.floor(viewH * dpr));
-    fxCanvas.width = glCanvas.width;
-    fxCanvas.height = glCanvas.height;
+  let resizeRaf = 0;
+  let resizeSettleTimer = 0;
+  let matricesViewportDirty = false;
+  function syncViewportSize(force = false) {
     const r = glCanvas.getBoundingClientRect();
-    canvasRect = { left: r.left, top: r.top, width: r.width || viewW, height: r.height || viewH };
+    const w = r.width > 0 ? r.width : window.innerWidth;
+    const h = r.height > 0 ? r.height : window.innerHeight;
+    const nextDpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    const pw = Math.max(1, Math.round(w * nextDpr));
+    const ph = Math.max(1, Math.round(h * nextDpr));
+    canvasRect = { left: r.left, top: r.top, width: w, height: h };
+    if (
+      !force &&
+      glCanvas.width === pw &&
+      glCanvas.height === ph &&
+      Math.abs(viewW - w) < 0.5 &&
+      Math.abs(viewH - h) < 0.5 &&
+      dpr === nextDpr
+    ) {
+      return false;
+    }
+    viewW = w;
+    viewH = h;
+    dpr = nextDpr;
+    glCanvas.width = pw;
+    glCanvas.height = ph;
+    fxCanvas.width = pw;
+    fxCanvas.height = ph;
+    matricesViewportDirty = true;
+    return true;
   }
-  window.addEventListener('resize', resize);
-  resize();
+  function scheduleResizeSync() {
+    syncViewportSize();
+    if (!resizeRaf) {
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        syncViewportSize();
+      });
+    }
+    if (resizeSettleTimer) clearTimeout(resizeSettleTimer);
+    // Catch delayed WebKit layout settles after fold/unfold or orientation animations.
+    resizeSettleTimer = setTimeout(() => {
+      resizeSettleTimer = 0;
+      syncViewportSize();
+    }, 220);
+  }
+  window.addEventListener('resize', scheduleResizeSync);
+  window.addEventListener('orientationchange', scheduleResizeSync);
+  window.addEventListener('pageshow', scheduleResizeSync);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', scheduleResizeSync);
+    window.visualViewport.addEventListener('scroll', scheduleResizeSync);
+  }
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(scheduleResizeSync);
+    ro.observe(glCanvas);
+  }
+  syncViewportSize(true);
 
   function firePowerVisualsAndSim(powerId, arg, gx, gy, pulseDock = true, isVolcanoBomb = false, isReplay = false) {
     const qx10 = Math.max(30, Math.min(610, Math.round(gx * 10)));
@@ -1537,8 +1582,24 @@ async function main() {
   }
   function aim(cx, cy) {
     if (cx == null || cy == null || !canAim()) return null;
-    return raycastIsland(lastMatrices.invViewProj, cx - canvasRect.left, cy - canvasRect.top,
-      canvasRect.width, canvasRect.height, sim.views().grid, models.volcano);
+    const r = glCanvas.getBoundingClientRect();
+    const rw = r.width > 0 ? r.width : viewW;
+    const rh = r.height > 0 ? r.height : viewH;
+    const aspectDrift = rh > 0 && Math.abs(lastMatrices.aspect - rw / rh) > 1e-3;
+    if (
+      matricesViewportDirty ||
+      aspectDrift ||
+      Math.abs(rw - viewW) > 0.5 ||
+      Math.abs(rh - viewH) > 0.5 ||
+      Math.abs(r.left - canvasRect.left) > 0.5 ||
+      Math.abs(r.top - canvasRect.top) > 0.5
+    ) {
+      syncViewportSize();
+      lastMatrices = camera.getMatrices(viewW, viewH);
+      matricesViewportDirty = false;
+    }
+    return raycastIsland(lastMatrices.invViewProj, cx - r.left, cy - r.top,
+      rw, rh, sim.views().grid, models.volcano);
   }
   const camera = createCamera3D(glCanvas, {
     summitY: VOLCANO_ORIGIN.wy,
@@ -1825,6 +1886,14 @@ async function main() {
   }
 
   function frame(ts) {
+    // Check layout box before any intra-frame DOM writes to avoid mid-frame layout flushes
+    const cw = glCanvas.clientWidth;
+    const ch = glCanvas.clientHeight;
+    const curDpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    if (cw > 0 && ch > 0 && (Math.abs(cw - viewW) > 0.5 || Math.abs(ch - viewH) > 0.5 || curDpr !== dpr)) {
+      syncViewportSize();
+    }
+
     const rawDtMs = Math.max(0.5, ts - lastTs);
     if (frameNum > 4 && rawDtMs < 200) {
       frameMsRing[frameMsIdx] = rawDtMs;
@@ -2119,6 +2188,7 @@ async function main() {
 
     camera.update(dt, totalShake);
     lastMatrices = camera.getMatrices(viewW, viewH);
+    matricesViewportDirty = false;
     const { viewProj: vp, eye, right: camRight, up: camUp } = lastMatrices;
 
     const burningCount = meta[17] >>> 0;

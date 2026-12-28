@@ -2554,6 +2554,138 @@ body.is-finishing #power-dock-host .pd3d-dock {
   }
 }
 
+/* Wide Portrait Screens (unfolded iPhone Duo 669x951, iPad portrait) */
+@media (min-width: 580px) and (min-height: 680px) and (orientation: portrait) {
+  .pb-modal-overlay {
+    padding: 18px;
+  }
+  .pb-modal-card {
+    width: min(100%, 580px);
+    max-height: min(92vh, 900px);
+    max-height: min(92dvh, 900px);
+    padding: 20px 24px 18px;
+    gap: 11px;
+    border-radius: 12px;
+  }
+  .pb-blood-brand {
+    padding-bottom: 8px;
+  }
+  .pb-blood-drop {
+    width: 17px;
+    height: 24px;
+  }
+  .pb-blood-word {
+    font-size: 24px;
+  }
+  .pb-modal-title {
+    font-size: 28px;
+  }
+  .pb-close-btn {
+    width: 34px;
+    height: 34px;
+    font-size: 15px;
+    border-radius: 8px;
+  }
+  .pb-lb-sub {
+    font-size: 13.5px;
+  }
+  .pb-top10-banner {
+    font-size: 18px;
+    padding: 10px 16px;
+  }
+  .pb-rank-label {
+    font-size: 15px;
+  }
+  .pb-rank-num {
+    font-size: 66px;
+  }
+  .pb-hero-time {
+    font-size: 46px;
+  }
+  .pb-modal-overlay.is-top10 .pb-hero-time {
+    font-size: 52px;
+  }
+  .pb-hero-meta {
+    font-size: 14px;
+    gap: 8px;
+  }
+  .pb-hl-tag {
+    font-size: 12px;
+    padding: 2px 9px 3px;
+  }
+  .pb-pace-row {
+    font-size: 13px;
+  }
+  .pb-watch-top-row {
+    font-size: 13px;
+  }
+  .pb-watch-top-btn {
+    font-size: 12px;
+    padding: 5px 11px;
+  }
+  .pb-lb-list {
+    gap: 5px;
+  }
+  .pb-lb-compact {
+    min-height: 204px;
+    max-height: min(46vh, 440px);
+    max-height: min(46dvh, 440px);
+  }
+  .pb-lb-row {
+    grid-template-columns: 44px 1fr auto 32px;
+    gap: 10px;
+    padding: 8px 13px;
+    font-size: 15px;
+    border-radius: 7px;
+  }
+  .pb-lb-replay,
+  .pb-lb-replay-gap {
+    width: 30px;
+    height: 28px;
+    font-size: 11.5px;
+  }
+  .pb-x-badge,
+  .pb-x-icon {
+    width: 15px;
+    height: 15px;
+  }
+  .pb-you {
+    font-size: 11px;
+    padding: 2px 6px;
+  }
+  .pb-btn-row {
+    gap: 10px;
+  }
+  .pb-btn {
+    min-height: 48px;
+    padding: 12px 18px;
+    font-size: 15px;
+    border-radius: 7px;
+  }
+  .pb-name-label {
+    font-size: 14px;
+  }
+  .pb-name-input {
+    padding: 13px 16px;
+    font-size: 17px;
+  }
+  .pb-lb-foot {
+    font-size: 13.5px;
+    gap: 10px;
+    padding-top: 12px;
+  }
+  .pb-link-btn {
+    font-size: 13.5px;
+  }
+  .pb-link-btn.pb-link-x {
+    padding: 7px 13px;
+  }
+  .pb-credit {
+    font-size: 12px;
+    padding-top: 8px;
+  }
+}
+
 /* --------------------------------------------------------------------------
    Floating Combo Callouts (#combo-toast-host / .pb-combo-toast)
    -------------------------------------------------------------------------- */
