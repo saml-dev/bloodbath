@@ -173,7 +173,7 @@ async function main() {
   let initialToken = null;
   try {
     [sim, initialToken] = await Promise.all([
-      loadBattleWasm('./civ.wasm?v=82'),
+      loadBattleWasm('./civ.wasm?v=84'),
       fetchRunToken(),
     ]);
   } catch {
@@ -429,12 +429,14 @@ async function main() {
   const MAX_REPLAY_IDLE_TICKS = 900;
   const SKY_LEAD_TICKS = 8;
   const VOLCANO_LEAD_TICKS = 26;
-  const MAX_VORTICES = 128;
+  const MAX_VORTICES = 2;
   const VORTEX_META_BASE = 32;
   const MAX_PARTIES = 32;
   const PARTY_META_BASE = 416;
   const vortexSmoothArr = new Float32Array(MAX_VORTICES);
   const vortexElemArr = new Uint8Array(MAX_VORTICES);
+  const vortexGenArr = new Uint32Array(MAX_VORTICES);
+  let vortexGenSeq = 0;
   let lastPropSyncTick = 0;
   let lastTerrainSyncTick = 0;
   let lastFirestormSyncTick = 0;
@@ -652,6 +654,7 @@ async function main() {
     lastResetGen = meta[16];
     lastComboSeq = meta[28] >>> 8;
     vortexSmoothArr.fill(0);
+    vortexGenArr.fill(0);
     syncAllVisualsFromSim(meta, grid, agents, meta[0] >>> 0);
     accLocal = 0;
     renderReplayBar();
@@ -705,6 +708,7 @@ async function main() {
     camera.cancelCarve();
     lastRayCast = lastRayTick = -Infinity;
     vortexSmoothArr.fill(0);
+    vortexGenArr.fill(0);
     clearWorldKillPoppers();
     celebrationFx.stop();
     if (runState === 'running' && runPowersUsed > 0 && !replayState) {
@@ -1253,8 +1257,27 @@ async function main() {
     const preHole = preMeta[25];
     const preCombo = preMeta[28];
     const volcanoSpent = preMeta[31];
+    // Track which tornado slot PWR_VORTEX will occupy (first free, else lowest timer)
+    // so reused slots fade in cleanly and get a distinct Prism Beam identity.
+    let spawnedVortexSlot = -1;
+    if (powerId === 5) {
+      let bestSlot = 0;
+      let minT = 0xffffffff;
+      for (let k = 0; k < MAX_VORTICES; k++) {
+        const tCur = preMeta[VORTEX_META_BASE + k * 3] & 511;
+        if (tCur === 0) {
+          bestSlot = k;
+          break;
+        }
+        if (tCur < minT) {
+          minT = tCur;
+          bestSlot = k;
+        }
+      }
+      spawnedVortexSlot = bestSlot;
+    }
     // Snapshot active tornado slots BEFORE sim.power(10, ...) because Prism Beam
-    // drains 42 ticks and may clear a vortex on its final burnout cast.
+    // drains 60 ticks and may clear a vortex on its final burnout cast.
     let prePrisms = null;
     if (powerId === 10) {
       const f = Math.fround;
@@ -1267,11 +1290,15 @@ async function main() {
         const dx = f(f(tx * f(.01)) - f(px)), dy = f(f(ty * f(.01)) - f(py));
         if (f(f(dx * dx) + f(dy * dy)) >= 120) continue;
         if (!prePrisms) prePrisms = [];
-        prePrisms.push({ slot: k, tx, ty });
+        prePrisms.push({ slot: vortexGenArr[k] || (k + 1), tx, ty });
         if (prePrisms.length >= 3) break;
       }
     }
     sim.power(powerId, arg, qx, qy);
+    if (spawnedVortexSlot >= 0) {
+      vortexSmoothArr[spawnedVortexSlot] = 0;
+      vortexGenArr[spawnedVortexSlot] = ++vortexGenSeq;
+    }
     const postMeta = sim.views().meta;
     terrainDirty = true;
     if (powerId === 3 || powerId === 6 || powerId === 8 || powerId === 10) propsDirty = true;
@@ -1531,6 +1558,7 @@ async function main() {
     camera.cancelCarve();
     lastRayCast = lastRayTick = -Infinity;
     vortexSmoothArr.fill(0);
+    vortexGenArr.fill(0);
     if (replayState) {
       replayState = null;
       renderReplayBar();

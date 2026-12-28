@@ -12,8 +12,8 @@ pub const GRID_CELLS: u64 = 4096
 pub const CELL_STRIDE: u64 = 4   // [height(0..1), biome_decor(0..4), fx(-1 ice .. 0 .. +1 fire), bldg(0..7)]
 pub const AGENT_STRIDE: u64 = 8  // [x, y, vx, vy, style(0..5), state(0..7), alive(0/1), tag]
 pub const META_LEN: u64 = 512
-pub const MAX_VORTICES: u64 = 128
-pub const M_VORTEX_BASE: u64 = 32   // 128 slots x [timer, x100, y100] at meta[32..415]
+pub const MAX_VORTICES: u64 = 2
+pub const M_VORTEX_BASE: u64 = 32   // Up to MAX_VORTICES slots x [timer, x100, y100] (reserved meta[32..415])
 pub const MAX_PARTIES: u64 = 32
 pub const M_PARTY_BASE: u64 = 416   // 32 slots x [timer, x100, y100] at meta[416..511]
 
@@ -227,7 +227,7 @@ priv fn infuse_nearby_vortices(mut meta: [u32], px: f32, py: f32, elem: u32, rad
         let dy = vy - py
         if dx * dx + dy * dy < radius2 {
             let cur_elem = (raw_v >> 9u32) & 0x7u32
-            let new_t = if vt < 175u32 { 175u32 } else { vt }
+            let new_t = vt
             let upper = raw_v & 0xffff_f000u32
             meta[vb] = upper | ((elem & 0x7u32) << 9u32) | new_t
             if cur_elem != elem { hit += 1u32 }
@@ -829,7 +829,7 @@ pub fn apply_power(
             emit_combo(mut meta, COMBO_STEAM_QUENCH, px, py)
         }
     } else if power_id == PWR_VORTEX {
-        // Spawn into the first free tornado slot (up to 128 simultaneous 3D tornadoes!), or replace oldest
+        // Spawn into the first free tornado slot (up to MAX_VORTICES simultaneous tornadoes), or replace oldest
         let best_slot: u64 = 0
         let min_t: u32 = 0xffff_ffffu32
         for k in 0..MAX_VORTICES {
@@ -1050,7 +1050,7 @@ pub fn apply_power(
                     let ox = agents[ab + A_X] - tx
                     let oy = agents[ab + A_Y] - ty
                     if ox * ox + oy * oy > 520.0f32 { continue }
-                    let half_w = if agents[ab + A_STATE] == ST_FROZEN { 2.3f32 } else { 1.45f32 }
+                    let half_w = if agents[ab + A_STATE] == ST_FROZEN { 2.3f32 } else { 1.1f32 }
                     for b in 0..5u64 {
                         let proj = ox * rdx[b] + oy * rdy[b]
                         if proj > 0.4f32 && proj < 22.0f32 {
@@ -1064,8 +1064,8 @@ pub fn apply_power(
                         }
                     }
                 }
-                // Drain tornado timer so Prism Beam supercharges & burns it out in ~4-5 casts
-                let new_vt = if vt > 42u32 { vt - 42u32 } else { 0u32 }
+                // Drain tornado timer so Prism Beam supercharges & burns it out in ~3 casts
+                let new_vt = if vt > 60u32 { vt - 60u32 } else { 0u32 }
                 meta[vb] = if new_vt == 0u32 { 0u32 } else { (raw_v & 0xffff_fe00u32) | new_vt }
                 emit_combo(mut meta, COMBO_PRISM_BEAM, tx, ty)
             }
@@ -1098,7 +1098,13 @@ pub fn apply_power(
             let bdx = px - bhx
             let bdy = py - bhy
             if bdx * bdx + bdy * bdy < 64.0f32 {
-                // Immediately detonate the singularity in a superheated lens collapse!
+                // Immediately detonate the singularity in a superheated lens collapse,
+                // scaling blast radius over the first 18 ticks of gravity pull.
+                let bh_rem = bh_raw_d & 0x1ffu32
+                let age = if bh_rem < 78u32 { (78u32 - bh_rem).to_f32() } else { 0.0f32 }
+                let charge = min_f(1.0f32, age / 18.0f32)
+                let kill_r2 = 24.0f32 + 24.0f32 * charge
+                let fling_r2 = 84.0f32 + 36.0f32 * charge
                 meta[M_BH_TIMER] = 0u32
                 for i in 0..n {
                     let ab = i * AGENT_STRIDE
@@ -1106,11 +1112,11 @@ pub fn apply_power(
                     let dx = agents[ab + A_X] - bhx
                     let dy = agents[ab + A_Y] - bhy
                     let d2 = dx * dx + dy * dy
-                    if d2 < 48.0f32 {
+                    if d2 < kill_r2 {
                         agents[ab + A_ALIVE] = 0.0f32
                         agents[ab + A_STATE] = ST_JUST_POPPED
                         kills += 1u32
-                    } else if d2 < 120.0f32 {
+                    } else if d2 < fling_r2 {
                         let dist = std.f32.sqrt(d2 + 0.1f32)
                         let inv = 1.0f32 / dist
                         agents[ab + A_VX] = dx * inv * 0.62f32
@@ -1159,11 +1165,11 @@ pub fn step_world(
     meta[M_TICK] = tick
     let rng = meta[M_RNG_IDX]
 
-    // Step up to 128 simultaneous active drifting 3D Tornadoes! (With elemental trails & auto-ignition!)
+    // Step up to MAX_VORTICES simultaneous active drifting 3D Tornadoes! (With elemental trails & auto-ignition!)
     let v_cnt: u64 = 0
-    let vx_arr: [f32; 128] = [0.0f32; 128]
-    let vy_arr: [f32; 128] = [0.0f32; 128]
-    let ve_arr: [u32; 128] = [0u32; 128]
+    let vx_arr: [f32; 2] = [0.0f32; 2]
+    let vy_arr: [f32; 2] = [0.0f32; 2]
+    let ve_arr: [u32; 2] = [0u32; 2]
     let max_v_timer: u32 = 0u32
     let v_x: f32 = 32.0f32
     let v_y: f32 = 32.0f32
@@ -1437,7 +1443,7 @@ pub fn step_world(
                     if fling_out {
                         let ve = ve_arr[vk]
                         // Firenado scorches some victims mid-air; Stormnado zaps a few with lightning!
-                        if ve == VELEM_FIRE && vu1 < 0.18f32 {
+                        if ve == VELEM_FIRE && vu1 < 0.34f32 {
                             agents[ab + A_ALIVE] = 0.0f32
                             agents[ab + A_STATE] = ST_JUST_POPPED
                             cnt_pops_tick += 1u32
@@ -1548,7 +1554,7 @@ pub fn step_world(
                     }
                     continue
                 }
-            } else if bd2 < 156.0f32 {
+            } else if bd2 < (if bh_elem == 1u32 { 225.0f32 } else { 156.0f32 }) {
                 cnt_panicking += 1u32
                 let dist = std.f32.sqrt(bd2 + 0.25f32)
                 let inv = 1.0f32 / dist
@@ -1838,7 +1844,7 @@ pub fn step_world(
                     let inv = 1.0f32 / std.f32.sqrt(pd2 + 0.4f32)
                     let rx = -pdx * inv
                     let ry = -pdy * inv
-                    let desired_r = 2.0f32 + std.f32.sqrt(tag) * 4.5f32
+                    let desired_r = 2.0f32 + std.f32.sqrt(tag) * (if any_rave { 3.0f32 } else { 4.5f32 })
                     let cur_r = std.f32.sqrt(pd2)
                     let radial = clamp_f(desired_r - cur_r, -1.0f32, 1.0f32) * 0.45f32
                     let spin_dir = if (i & 1) == 0 { 0.72f32 } else { -0.72f32 }
@@ -1850,7 +1856,7 @@ pub fn step_world(
                     let jy = (hash2d(i.to_i64(), 29, 0x91a3u32) - 0.5f32) * 8.5f32
                     tx = near_px + jx
                     ty = near_py + jy
-                    speed = 0.14f32 * speed_var
+                    speed = (if any_rave { 0.2f32 } else { 0.14f32 }) * speed_var
                 }
             } else {
                 // Far away islanders continue independent random strolling
@@ -2178,16 +2184,15 @@ test "blizzardnado freezes prism beam drains tornado and volcano kills inner rin
     assert saw_frozen
     assert m[M_ZAPPED] == m[M_DIRECT_TOT] + m[M_DROWNED_TOT] + m[M_BURNED_TOT]
 
-    // Prism beam drains tornado timer by 42 ticks per hit until cleared
+    // Prism beam drains tornado timer by 60 ticks per hit until cleared in 3 casts
     let _ = apply_power(mut m, mut g, mut a, PWR_RESET, 0u32, 32.0f32, 32.0f32)
     let _ = apply_power(mut m, mut g, mut a, PWR_VORTEX, 0u32, 20.0f32, 20.0f32)
     let vt0 = m[M_VORTEX_BASE] & 0x1ffu32
     assert vt0 == 175u32
     let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
-    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 133u32
+    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 115u32
     let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
-    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
-    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
+    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 55u32
     let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 20.0f32, 20.0f32)
     assert m[M_VORTEX_BASE] == 0u32
     assert m[M_VORTEX_TIMER] == 0u32
@@ -2270,4 +2275,115 @@ test "islanders never spawn or walk onto the volcano" {
             }
         }
     }
+}
+
+test "combo balance tornado cap non-refresh gravity lens ramp and plasma pull" {
+    let m: [u32; 512] = [0u32; 512]
+    let g: [f32; 16384] = [0.0f32; 16384]
+    let a: [f32; 3200] = [0.0f32; 3200]
+
+    assert init_world(mut m, mut g, mut a, 400u32, 7331u32) == 1u32
+
+    // 1. Tornado cap = 2: third placement replaces the lowest-timer slot; slot 2 stays empty
+    let _ = apply_power(mut m, mut g, mut a, PWR_VORTEX, 0u32, 16.0f32, 16.0f32)
+    for _ in 0..10u64 {
+        let _ = step_world(mut m, mut g, mut a)
+    }
+    let _ = apply_power(mut m, mut g, mut a, PWR_VORTEX, 0u32, 46.0f32, 46.0f32)
+    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 165u32
+    assert (m[M_VORTEX_BASE + 3] & 0x1ffu32) == 175u32
+    assert m[M_VORTEX_BASE + 6] == 0u32
+
+    // Infusing slot 0 does NOT restore timer back to 175
+    let s0x = m[M_VORTEX_BASE + 1].to_f32() * 0.01f32
+    let s0y = m[M_VORTEX_BASE + 2].to_f32() * 0.01f32
+    let _ = apply_power(mut m, mut g, mut a, PWR_LIGHTNING, 0u32, s0x, s0y)
+    assert ((m[M_VORTEX_BASE] >> 9u32) & 0x7u32) == VELEM_LIGHTNING
+    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 165u32
+    let _ = apply_power(mut m, mut g, mut a, PWR_METEOR, 0u32, s0x, s0y)
+    assert ((m[M_VORTEX_BASE] >> 9u32) & 0x7u32) == VELEM_FIRE
+    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 165u32
+
+    // Placing a 3rd tornado replaces slot 0 (165 < 175), preserving slot 1 and leaving slot 2 empty
+    let _ = apply_power(mut m, mut g, mut a, PWR_VORTEX, 0u32, 18.0f32, 46.0f32)
+    assert (m[M_VORTEX_BASE] & 0x1ffu32) == 175u32
+    assert m[M_VORTEX_BASE + 1] == 1800u32
+    assert m[M_VORTEX_BASE + 2] == 4600u32
+    assert (m[M_VORTEX_BASE + 3] & 0x1ffu32) == 175u32
+    assert m[M_VORTEX_BASE + 6] == 0u32
+
+    // 2. Gravity Lens warmup ramp: age 0 kills < 24 and flings < 84; age 18 kills < 48 and flings < 120
+    let _ = apply_power(mut m, mut g, mut a, PWR_RESET, 0u32, 32.0f32, 32.0f32)
+    // Place 3 test agents at d2 = 20 (dx=4.47), d2 = 36 (dx=6.0), d2 = 100 (dx=10.0) from (20, 20)
+    a[A_X] = 24.4f32
+    a[A_Y] = 20.0f32
+    a[A_ALIVE] = 1.0f32
+    a[A_STATE] = ST_CHILL
+    a[AGENT_STRIDE + A_X] = 26.0f32
+    a[AGENT_STRIDE + A_Y] = 20.0f32
+    a[AGENT_STRIDE + A_ALIVE] = 1.0f32
+    a[AGENT_STRIDE + A_STATE] = ST_CHILL
+    a[2 * AGENT_STRIDE + A_X] = 30.0f32
+    a[2 * AGENT_STRIDE + A_Y] = 20.0f32
+    a[2 * AGENT_STRIDE + A_ALIVE] = 1.0f32
+    a[2 * AGENT_STRIDE + A_STATE] = ST_CHILL
+
+    let _ = apply_power(mut m, mut g, mut a, PWR_BLACKHOLE, 0u32, 20.0f32, 20.0f32)
+    // Cast Beam offset at (14, 20) so Beam core (r2=14.2) doesn't touch agents at x>=24.4 while d2(6^2=36) < 64 triggers Lens
+    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 14.0f32, 20.0f32)
+    assert (m[M_COMBO_EVENT] & 0xffu32) == COMBO_GRAVITY_LENS
+    assert a[A_ALIVE] == 0.0f32
+    assert a[AGENT_STRIDE + A_ALIVE] > 1.0f32
+    assert a[AGENT_STRIDE + A_STATE] == ST_AIRBORNE
+    assert a[2 * AGENT_STRIDE + A_STATE] == ST_CHILL
+
+    // Now test age 18 (full charge): agent at d2=36 dies, agent at d2=100 gets flung
+    let _ = apply_power(mut m, mut g, mut a, PWR_RESET, 0u32, 32.0f32, 32.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_BLACKHOLE, 0u32, 20.0f32, 20.0f32)
+    for _ in 0..18u64 {
+        let _ = step_world(mut m, mut g, mut a)
+    }
+    assert (m[M_BH_TIMER] & 0x1ffu32) == 60u32
+    a[AGENT_STRIDE + A_X] = 26.0f32
+    a[AGENT_STRIDE + A_Y] = 20.0f32
+    a[AGENT_STRIDE + A_ALIVE] = 1.0f32
+    a[AGENT_STRIDE + A_STATE] = ST_CHILL
+    a[2 * AGENT_STRIDE + A_X] = 30.0f32
+    a[2 * AGENT_STRIDE + A_Y] = 20.0f32
+    a[2 * AGENT_STRIDE + A_ALIVE] = 1.0f32
+    a[2 * AGENT_STRIDE + A_STATE] = ST_CHILL
+    let _ = apply_power(mut m, mut g, mut a, PWR_DEATHRAY, 0u32, 14.0f32, 20.0f32)
+    assert a[AGENT_STRIDE + A_ALIVE] == 0.0f32
+    assert a[2 * AGENT_STRIDE + A_ALIVE] > 1.0f32
+    assert a[2 * AGENT_STRIDE + A_STATE] == ST_AIRBORNE
+    assert m[M_ZAPPED] == m[M_DIRECT_TOT] + m[M_DROWNED_TOT] + m[M_BURNED_TOT]
+
+    // 3. Plasma Collapse widened pull radius (d2=196 inside 225, outside normal Void 156)
+    let _ = apply_power(mut m, mut g, mut a, PWR_RESET, 0u32, 32.0f32, 32.0f32)
+    let _ = apply_power(mut m, mut g, mut a, PWR_BLACKHOLE, 0u32, 16.0f32, 20.0f32)
+    a[A_X] = 30.0f32
+    a[A_Y] = 20.0f32
+    a[A_VX] = 0.0f32
+    a[A_VY] = 0.0f32
+    a[A_ALIVE] = 1.0f32
+    a[A_STATE] = ST_CHILL
+    let _ = step_world(mut m, mut g, mut a)
+    // Normal Void should NOT pull agent at distance 14 (d2=196 >= 156)
+    assert a[A_STATE] != ST_PANIC
+    assert a[A_ALIVE] == 1.0f32
+    // Charge into Plasma Collapse (Meteor on BH at 16,20) and re-place agent at distance 14
+    let _ = apply_power(mut m, mut g, mut a, PWR_METEOR, 0u32, 16.0f32, 20.0f32)
+    assert ((m[M_BH_TIMER] >> 9u32) & 0x7u32) == 1u32
+    a[A_X] = 30.0f32
+    a[A_Y] = 20.0f32
+    a[A_VX] = 0.0f32
+    a[A_VY] = 0.0f32
+    a[A_ALIVE] = 1.0f32
+    a[A_STATE] = ST_CHILL
+    let _ = step_world(mut m, mut g, mut a)
+    // Plasma Collapse pulls agent inward at distance 14 (d2=196 < 225)
+    assert a[A_STATE] == ST_PANIC
+    assert a[A_VX] < -0.02f32
+    assert a[A_X] < 30.0f32
+    assert m[M_ZAPPED] == m[M_DIRECT_TOT] + m[M_DROWNED_TOT] + m[M_BURNED_TOT]
 }
